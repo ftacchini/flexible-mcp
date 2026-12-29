@@ -12,6 +12,7 @@
         "experimentalDecorators": true,
         "emitDecoratorMetadata": true,
         "declaration": true,
+        "stripInternal": true,
         "declarationDir": "dts",
         "esModuleInterop": true,
         "skipLibCheck": true,

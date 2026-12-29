@@ -21,6 +21,7 @@ describe('McpToolCatalog', () => {
             'add',
             'echo_raw',
             'fragile',
+            'plain_value',
             'explode',
         ]);
     });
@@ -100,9 +101,9 @@ describe('McpToolCatalog', () => {
         }
 
         it('lists only the tools whose scopes the caller holds; tools without McpScope are for everyone', async () => {
-            expect(await visible([])).toEqual(['add', 'echo_raw', 'fragile', 'explode']);
-            expect(await visible(['read'])).toEqual(['get_project', 'add', 'echo_raw', 'fragile', 'explode']);
-            expect(await visible(['read', 'write'])).toEqual(['get_project', 'rename_project', 'add', 'echo_raw', 'fragile', 'explode']);
+            expect(await visible([])).toEqual(['add', 'echo_raw', 'fragile', 'plain_value', 'explode']);
+            expect(await visible(['read'])).toEqual(['get_project', 'add', 'echo_raw', 'fragile', 'plain_value', 'explode']);
+            expect(await visible(['read', 'write'])).toEqual(['get_project', 'rename_project', 'add', 'echo_raw', 'fragile', 'plain_value', 'explode']);
             expect(await visible(['read', 'write', 'admin'])).toEqual([
                 'get_project',
                 'rename_project',
@@ -110,6 +111,7 @@ describe('McpToolCatalog', () => {
                 'add',
                 'echo_raw',
                 'fragile',
+                'plain_value',
                 'explode',
             ]);
         });
@@ -193,7 +195,44 @@ describe('McpToolCatalog', () => {
                     }
                     return Defaults;
                 })
-            ).toThrowError(McpToolDeclarationError, /valid argument name/);
+            ).toThrowError(McpToolDeclarationError, /needs a name option/);
+            // A name the parser got wrong but that looks valid ("y" for "other") is refused too.
+            expect(
+                controllerWith(() => {
+                    @Controller()
+                    class Shifted {
+                        @Route(McpTool, { name: 'x', description: 'X.' })
+                        async x(
+                            @Param(McpArgument) limit: number = Math.min(1, 2),
+                            @Param(McpArgument) other: number
+                        ): Promise<void> {}
+                    }
+                    return Shifted;
+                })
+            ).toThrowError(McpToolDeclarationError);
+            // Named arguments are fine whatever the source looks like.
+            @Controller()
+            class Named {
+                @Route(McpTool, { name: 'x', description: 'X.' })
+                async x(
+                    @Param(McpArgument, { name: 'limit' }) limit: number = Math.min(1, 2),
+                    @Param(McpArgument, { name: 'other' }) other: number
+                ): Promise<void> {}
+            }
+            expect(Object.keys((McpToolCatalog.fromControllers([Named]).get('x')!.description.inputSchema as any).properties)).toEqual(['limit', 'other']);
+        });
+
+        it('a schema ajv refuses in strict mode (unknown keyword)', () => {
+            expect(
+                controllerWith(() => {
+                    @Controller()
+                    class Typo {
+                        @Route(McpTool, { name: 'x', description: 'X.' })
+                        async x(@Param(McpArgument, { schema: { type: 'string', maxLenght: 3 } }) s: string): Promise<void> {}
+                    }
+                    return Typo;
+                })
+            ).toThrowError(McpToolDeclarationError, /invalid input schema/);
         });
 
         it('a tool without a description', () => {

@@ -11,7 +11,7 @@ import { McpRequestContext } from '../mcp-request-context';
 import { ToolAnnotations, toolAnnotations } from '../tool-effect';
 import { isMcpArgumentType, JsonSchema } from './json-schema';
 
-/** Thrown when a call's arguments don't fit the tool: answered as JSON-RPC invalid params. */
+/** Thrown when a call's arguments don't fit the tool: answered as a tool error (`isError`). */
 export class McpInvalidArgumentsError extends Error {
     constructor(message: string) {
         super(message);
@@ -117,7 +117,7 @@ export class McpToolCatalog {
     }
 
     public static fromControllers(controllers: readonly Type<object>[]): McpToolCatalog {
-        const ajv = new Ajv2020({ allErrors: false });
+        const ajv = new Ajv2020({ allErrors: false, strict: true, logger: false });
         addFormats(ajv);
         const tools: McpToolDefinition[] = [];
         const seen = new Set<string>();
@@ -231,6 +231,9 @@ function readTool(
     }
 
     const extractors: ExtractorDefinition<any>[] = Reflect.getMetadata(EXTRACTOR_KEY, prototype, method) ?? [];
+    // flexible-decorators reads parameter names from the method's source; default values and
+    // destructuring can shift them, so such methods must name every argument.
+    const namesAreReliable = !hasComplexParameters((prototype as any)[method]);
     const paramTypes: unknown[] = Reflect.getMetadata('design:paramtypes', prototype, method) ?? [];
     const properties: Record<string, JsonSchema> = {};
     const required: string[] = [];
@@ -242,6 +245,11 @@ function readTool(
         // An inferred name comes from parsing the method's source (flexible-decorators); a default
         // value or destructuring can make it wrong, so it must look like a plain identifier.
         const valid = config.name !== undefined ? ARGUMENT_NAME : INFERRED_ARGUMENT_NAME;
+        if (config.name === undefined && !namesAreReliable) {
+            throw new McpToolDeclarationError(
+                `${where}: parameter ${extractor.index} needs a name option (the method has default values or destructuring)`
+            );
+        }
         if (!argName || !valid.test(argName)) {
             throw new McpToolDeclarationError(
                 `${where}: parameter ${extractor.index} needs a valid argument name` +
@@ -301,6 +309,28 @@ function readTool(
         ...(annotations ? { annotations } : {}),
     };
     return new McpToolDefinition(description, args, validate, callerFilterRecipes);
+}
+
+/** Whether the parameter list (top level of the first parentheses) holds defaults or patterns. */
+function hasComplexParameters(fn: unknown): boolean {
+    if (typeof fn !== 'function') return true;
+    const source = Function.prototype.toString.call(fn);
+    const start = source.indexOf('(');
+    if (start < 0) return true;
+    let depth = 0;
+    for (let i = start; i < source.length; i++) {
+        const c = source[i];
+        if (c === '(') {
+            depth++;
+            if (depth > 1) return true;
+        } else if (c === ')') {
+            depth--;
+            if (depth === 0) return false;
+        } else if (depth === 1 && (c === '=' || c === '{' || c === '[' || c === '`' || c === '"' || c === "'")) {
+            return true;
+        }
+    }
+    return true;
 }
 
 const ARGUMENT_NAME = /^[A-Za-z0-9_.-]{1,64}$/;

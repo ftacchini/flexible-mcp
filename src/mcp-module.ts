@@ -52,6 +52,7 @@ export class McpModule {
         return new McpModuleBuilder();
     }
 
+    /** @internal Built by `McpModule.builder()`. */
     constructor(
         public readonly serverInfo: McpServerInfo,
         private readonly catalog: McpToolCatalog,
@@ -170,7 +171,7 @@ export class McpModule {
         return McpToolResult.error(`The tool ${name} failed`);
     }
 
-    /** Logs an error of the MCP layer (never sent to the client). */
+    /** @internal Logs an error of the MCP layer (never sent to the client). */
     public reportError(message: string, error: unknown, details: Record<string, unknown> = {}): void {
         this.logger()?.error(message, { ...details, ...(error !== undefined ? { error: describe(error) } : {}) });
     }

@@ -111,7 +111,7 @@ describe('flexible-mcp with the SDK client', () => {
     it('lists only the tools the caller\'s scopes allow, with inferred schemas and annotations', async () => {
         const reader = await client('Bearer ada:read');
         const { tools } = await reader.listTools();
-        expect(tools.map((t) => t.name)).toEqual(['get_project', 'add', 'echo_raw', 'fragile', 'explode']);
+        expect(tools.map((t) => t.name)).toEqual(['get_project', 'add', 'echo_raw', 'fragile', 'plain_value', 'explode']);
         const getProject = tools.find((t) => t.name === 'get_project')!;
         expect(getProject.description).toBe('Reads a project.');
         expect(getProject.annotations).toEqual(jasmine.objectContaining({ readOnlyHint: true }));
@@ -208,6 +208,13 @@ describe('flexible-mcp with the SDK client', () => {
         expect(result.isError).toBe(true);
         expect(result.content[0].text).toBe('The tool explode failed');
         expect(JSON.stringify(result)).not.toContain('secret internal detail');
+    });
+
+    it('a tool answering no McpToolResult fails like a throwing tool', async () => {
+        const c = await client('Bearer ada:');
+        const result: any = await c.callTool({ name: 'plain_value', arguments: {} });
+        expect(result.isError).toBe(true);
+        expect(result.content[0].text).toBe('The tool plain_value failed');
     });
 
     it('an unauthenticated request gets 401 with the RFC 9728 challenge', async () => {

@@ -112,6 +112,11 @@ export class UtilityTools {
         return McpToolResult.text('fine');
     }
 
+    @Route(McpTool, { name: 'plain_value', description: 'Answers a plain value, which is not a result.' })
+    async plainValue(): Promise<any> {
+        return 42;
+    }
+
     @Route(McpTool, { name: 'explode', description: 'Always fails.' })
     async explode(): Promise<McpToolResult> {
         throw new Error('secret internal detail');

@@ -120,14 +120,14 @@ The effect is a hint for clients (for example to confirm a destructive call). It
 
 | Parameter | Schema |
 |---|---|
-| name | `name` option, else the parameter's name (read from the method's source; a default value or destructuring can confuse it, which fails at `build()`: give such parameters a `name`) |
+| name | `name` option, else the parameter's name (read from the method's source; a method with default values or destructuring must give every argument a `name`, or `build()` fails) |
 | `string`, `number`, `boolean` | `{ type: 'string' }`, `{ type: 'number' }`, `{ type: 'boolean' }` (from TypeScript's `design:paramtypes`) |
 | a value object | its static `mcpSchema`; the method receives `Type.from(raw)` |
 | anything else (arrays, objects, unions, interfaces) | give it a `schema`, or use a value object |
 | `optional: true` | not in `required`; the method receives `undefined` when left out |
 | `description` | added to the property |
 
-An inferred schema is closed (`additionalProperties: false`); an explicit `inputSchema` is used as given. Schemas are JSON Schema 2020-12 (MCP's default), compiled in ajv's strict mode, so a misspelled keyword fails at `build()`. Arguments are validated before routing: a call that doesn't fit, or a value object whose `from` throws, answers a tool error naming the problem (`isError: true`, so the model can correct the call) and never reaches the method. TypeScript can't see `?` or `| undefined` in decorator metadata, so optional arguments must say `optional: true`. Requires `emitDecoratorMetadata`.
+An inferred schema is closed (`additionalProperties: false`); an explicit `inputSchema` is used as given. Schemas are JSON Schema 2020-12 only (MCP's default; a schema declaring another `$schema` dialect fails at `build()`), compiled in ajv's strict mode, so unknown keywords and incomplete type constraints fail at `build()`. Arguments are validated before routing: a call that doesn't fit, or a value object whose `from` throws, answers a tool error naming the problem (`isError: true`, so the model can correct the call) and never reaches the method. TypeScript can't see `?` or `| undefined` in decorator metadata, so optional arguments must say `optional: true`. Requires `emitDecoratorMetadata`.
 
 ```ts
 export class ProjectId {
@@ -136,7 +136,7 @@ export class ProjectId {
 }
 ```
 
-Declaration mistakes (no description, duplicate names, an argument type with no schema, `McpScope` without a scope) fail at `build()`, not at the first call.
+Declaration mistakes fail at `build()`, not at the first call: no description, an invalid or duplicate tool name, an argument type with no schema, an argument name that can't be inferred, a schema that doesn't compile, `McpScope` without a scope, two `@Controller` decorators, or a controller filter that isn't a caller filter.
 
 ### Extractors and results
 
