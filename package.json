@@ -1,0 +1,66 @@
+{
+  "name": "flexible-mcp",
+  "version": "0.1.0",
+  "description": "Model Context Protocol (MCP) tools servers for the Flexible framework, built on the official MCP TypeScript SDK",
+  "main": "dist/src/index.js",
+  "typings": "./dts/src/index.d.ts",
+  "files": [
+    "dist/src/**/*",
+    "dts/src/**/*",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "rimraf dist && rimraf dts && tsc",
+    "test": "npm run build && npm run unit-test && npm run integration-test",
+    "unit-test": "jasmine JASMINE_CONFIG_PATH=jasmine.unit-test.json",
+    "integration-test": "jasmine JASMINE_CONFIG_PATH=jasmine.integration-test.json"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ftacchini/flexible-mcp.git"
+  },
+  "keywords": [
+    "flexible",
+    "mcp",
+    "model-context-protocol",
+    "tools",
+    "framework"
+  ],
+  "author": "",
+  "license": "MIT",
+  "bugs": {
+    "url": "https://github.com/ftacchini/flexible-mcp/issues"
+  },
+  "homepage": "https://github.com/ftacchini/flexible-mcp#readme",
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "ajv": "^8.21.0",
+    "ajv-formats": "^3.0.1"
+  },
+  "peerDependencies": {
+    "flexible-core": "^0.2.1",
+    "flexible-decorators": "^0.2.1",
+    "flexible-http": "^0.2.4 || ^0.3.0",
+    "reflect-metadata": "^0.2.2",
+    "tsyringe": "^4.8.0"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.6",
+    "@types/jasmine": "^5.1.15",
+    "@types/node": "^22.20.8",
+    "@types/supertest": "^6.0.3",
+    "flexible-core": "^0.2.1",
+    "flexible-decorators": "^0.2.1",
+    "flexible-http": "^0.3.0",
+    "jasmine": "^5.13.0",
+    "reflect-metadata": "^0.2.2",
+    "rimraf": "^6.1.7",
+    "supertest": "^7.3.2",
+    "tsyringe": "^4.10.0",
+    "typescript": "^5.9.3"
+  }
+}
