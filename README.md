@@ -8,6 +8,8 @@ Tools are ordinary Flexible controller methods. The protocol (JSON-RPC, `initial
 npm install flexible-mcp flexible-core flexible-decorators flexible-http tsyringe reflect-metadata
 ```
 
+Node.js 20 or later.
+
 ## Composed apps
 
 flexible-mcp never authenticates. Your app's outer layer (for example a flexible-http app with its security middleware) authenticates `/mcp` like any other route and hands the request over; flexible-mcp runs the protocol and dispatches each `tools/call` into a tools app built from your controllers.
@@ -20,7 +22,7 @@ HTTP app (yours: auth)  ──handle(event, context)──▶  McpModule (SDK)  
 import 'reflect-metadata';
 import { FlexibleApp, FlexibleContainer, FlexibleEvent, FullEvent } from 'flexible-core';
 import { Controller, DecoratorsFrameworkModule, ExplicitControllerLoader, Param, Route } from 'flexible-decorators';
-import { FromHeaders, HttpGet, HttpModule, HttpPost, JsonResponse } from 'flexible-http';
+import { FromHeaders, HttpDelete, HttpGet, HttpModule, HttpPost, JsonResponse } from 'flexible-http';
 import { inject } from 'tsyringe';
 import { McpModule } from 'flexible-mcp';
 
@@ -29,7 +31,22 @@ class McpEndpoint {
   constructor(@inject('Mcp') private readonly mcp: McpModule) {}
 
   @Route(HttpPost, { path: '/mcp' })
-  async mcpRequest(@Param(FullEvent) event: FlexibleEvent, @Param(FromHeaders, { name: 'authorization' }) auth: string) {
+  async post(@Param(FullEvent) event: FlexibleEvent, @Param(FromHeaders, { name: 'authorization' }) auth: string) {
+    return this.mcpRequest(event, auth);
+  }
+
+  // GET and DELETE go to the module too: it answers them 405.
+  @Route(HttpGet, { path: '/mcp' })
+  async get(@Param(FullEvent) event: FlexibleEvent, @Param(FromHeaders, { name: 'authorization' }) auth: string) {
+    return this.mcpRequest(event, auth);
+  }
+
+  @Route(HttpDelete, { path: '/mcp' })
+  async delete(@Param(FullEvent) event: FlexibleEvent, @Param(FromHeaders, { name: 'authorization' }) auth: string) {
+    return this.mcpRequest(event, auth);
+  }
+
+  private async mcpRequest(event: FlexibleEvent, auth: string) {
     const user = await authenticate(auth);                 // your own authentication
     if (!user) return this.mcp.unauthorized();             // 401 + WWW-Authenticate (RFC 9728)
     return this.mcp.handle(event, { caller: user, grantedScopes: user.scopes });
@@ -65,7 +82,7 @@ await mcp.run();
 await http.run();
 ```
 
-The transport is stateless Streamable HTTP with JSON answers (no sessions, no server-sent events); one SDK server serves each request.
+The transport is stateless Streamable HTTP with JSON answers: one SDK server serves each POST, there are no sessions and no server-sent events, so GET and DELETE answer 405 (`Allow: POST`), which MCP clients accept.
 
 ## Tools
 
@@ -103,14 +120,14 @@ The effect is a hint for clients (for example to confirm a destructive call). It
 
 | Parameter | Schema |
 |---|---|
-| name | `name` option, else the parameter's name |
+| name | `name` option, else the parameter's name (read from the method's source; a default value or destructuring can confuse it, which fails at `build()`: give such parameters a `name`) |
 | `string`, `number`, `boolean` | `{ type: 'string' }`, `{ type: 'number' }`, `{ type: 'boolean' }` (from TypeScript's `design:paramtypes`) |
 | a value object | its static `mcpSchema`; the method receives `Type.from(raw)` |
 | anything else (arrays, objects, unions, interfaces) | give it a `schema`, or use a value object |
 | `optional: true` | not in `required`; the method receives `undefined` when left out |
 | `description` | added to the property |
 
-The schema is closed (`additionalProperties: false`). Arguments are validated (ajv) before routing: a call that doesn't fit, or a value object whose `from` throws, is refused as JSON-RPC invalid params and never reaches the method. TypeScript can't see `?` or `| undefined` in decorator metadata, so optional arguments must say `optional: true`. Requires `emitDecoratorMetadata`.
+An inferred schema is closed (`additionalProperties: false`); an explicit `inputSchema` is used as given. Schemas are JSON Schema 2020-12 (MCP's default), compiled in ajv's strict mode, so a misspelled keyword fails at `build()`. Arguments are validated before routing: a call that doesn't fit, or a value object whose `from` throws, answers a tool error naming the problem (`isError: true`, so the model can correct the call) and never reaches the method. TypeScript can't see `?` or `| undefined` in decorator metadata, so optional arguments must say `optional: true`. Requires `emitDecoratorMetadata`.
 
 ```ts
 export class ProjectId {
@@ -127,9 +144,9 @@ Declaration mistakes (no description, duplicate names, an argument type with no 
 - `McpArguments`: all arguments as sent.
 - `McpToolName`: the tool's name.
 - `McpCaller`: the `caller` the outer layer passed to `handle`.
-- `McpToolResult.text(text)`, `McpToolResult.json(value)` (a plain object is also sent as `structuredContent`), `McpToolResult.error(message)` (`isError: true`, a tool failure the model can read). A method may also return a string or a JSON value.
+- `McpToolResult.text(text)`, `McpToolResult.json(value)` (a plain object is also sent as `structuredContent`), `McpToolResult.error(message)` (`isError: true`, a tool failure the model can read).
 
-A method that throws answers `The tool <name> failed` (the error is logged, never sent).
+A tool method returns an `McpToolResult`; middleware may run before and after it (the last `McpToolResult` in the pipeline's responses is the answer). A method that throws, or answers no `McpToolResult`, answers `The tool <name> failed`; the error is logged, never sent. Calling an unknown tool, or one the caller may not use, is a JSON-RPC invalid-params error (`Unknown tool: <name>`).
 
 ## Who sees and calls a tool: caller filters
 
@@ -140,7 +157,7 @@ A method that throws answers `The tool <name> failed` (the error is logged, neve
 @Route(McpScope, { scope: ['projects:write', 'billing'] })
 ```
 
-`McpScope` extends `McpCallerFilter`, the base for filters that decide from the caller alone. Such filters do two jobs with one rule: on `tools/call` they are ordinary Flexible route filters, and on `tools/list` the same `allows(context)` decides whether the caller sees the tool at all. A tool the caller may not use is refused exactly like an unknown tool. Write your own by extending it:
+`McpScope` extends `McpCallerFilter`, the base for filters that decide from the caller alone. A caller filter may also be the controller's own filter (`@Controller({ filter: McpScope, configuration: { scope: 'admin' } })`); a tools controller has one `@Controller`, and its filter, if any, is a caller filter. Such filters do two jobs with one rule: on `tools/call` they are ordinary Flexible route filters, and on `tools/list` the same `allows(context)` decides whether the caller sees the tool at all. A tool the caller may not use is refused exactly like an unknown tool. Write your own by extending it:
 
 ```ts
 @injectable()

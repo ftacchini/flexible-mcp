@@ -26,9 +26,14 @@ export class McpHttpResponse {
             { name, version, ...(title ? { title } : {}) },
             { capabilities: { tools: { listChanged: false } }, ...(instructions ? { instructions } : {}) }
         );
-        server.setRequestHandler(ListToolsRequestSchema, async () => ({
-            tools: (await this.module.listTools(this.context)) as any[],
-        }));
+        server.setRequestHandler(ListToolsRequestSchema, async () => {
+            try {
+                return { tools: (await this.module.listTools(this.context)) as any[] };
+            } catch (error) {
+                this.module.reportError('MCP tools/list failed', error);
+                throw new McpError(ErrorCode.InternalError, 'Internal error');
+            }
+        });
         server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
             try {
                 const result = await this.module.callTool(
@@ -42,6 +47,7 @@ export class McpHttpResponse {
                 if (error instanceof McpCallRefused) {
                     throw new McpError(ErrorCode.InvalidParams, error.message);
                 }
+                this.module.reportError('MCP tools/call failed', error, { tool: request.params.name });
                 throw new McpError(ErrorCode.InternalError, 'Internal error');
             }
         });

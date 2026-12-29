@@ -1,5 +1,8 @@
-import { Controller, Param, Route } from 'flexible-decorators';
+import { AfterExecution, Controller, Param, Route } from 'flexible-decorators';
+import { injectable } from 'tsyringe';
 import {
+    McpCallerFilter,
+    McpRequestContext,
     McpArgument,
     McpArguments,
     McpCaller,
@@ -65,11 +68,33 @@ export class ProjectTools {
     }
 }
 
+/** A caller filter that fails for the caller "boom" (its message must never reach a client). */
+@injectable()
+export class FragileFilter extends McpCallerFilter {
+    allows(context: McpRequestContext): boolean {
+        if ((context.caller as TestCaller | undefined)?.userId === 'boom') {
+            throw new Error('db password=hunter2');
+        }
+        return true;
+    }
+}
+
+/** An after-middleware that answers nothing: the tool's own result must survive it. */
+@injectable()
+export class AuditMiddleware {
+    public static calls = 0;
+
+    async record(): Promise<void> {
+        AuditMiddleware.calls++;
+    }
+}
+
 @Controller({ singleton: true })
 export class UtilityTools {
     @Route(McpTool, { description: 'Adds two numbers.', effect: ToolEffect.READ_ONLY })
-    async add(@Param(McpArgument) a: number, @Param(McpArgument) b: number): Promise<number> {
-        return a + b;
+    @AfterExecution(AuditMiddleware, 'record', { singleton: true })
+    async add(@Param(McpArgument) a: number, @Param(McpArgument) b: number): Promise<McpToolResult> {
+        return McpToolResult.text(String(a + b));
     }
 
     @Route(McpTool, {
@@ -79,6 +104,12 @@ export class UtilityTools {
     })
     async echoRaw(@Param(McpArguments) args: Record<string, unknown>, @Param(McpToolName) name: string): Promise<McpToolResult> {
         return McpToolResult.json({ name, args });
+    }
+
+    @Route(McpTool, { name: 'fragile', description: 'Listed unless its filter fails.' })
+    @Route(FragileFilter)
+    async fragile(): Promise<McpToolResult> {
+        return McpToolResult.text('fine');
     }
 
     @Route(McpTool, { name: 'explode', description: 'Always fails.' })

@@ -5,7 +5,7 @@ import { FromHeaders, HttpDelete, HttpGet, HttpModule, HttpPost, JsonResponse } 
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { McpModule, McpRequestContext } from '../../src';
-import { ProjectTools, UtilityTools } from '../fixtures/sample-tools';
+import { AuditMiddleware, ProjectTools, UtilityTools } from '../fixtures/sample-tools';
 
 /**
  * Conformance: a real composed app (flexible-http outer layer with its own auth → McpModule →
@@ -111,7 +111,7 @@ describe('flexible-mcp with the SDK client', () => {
     it('lists only the tools the caller\'s scopes allow, with inferred schemas and annotations', async () => {
         const reader = await client('Bearer ada:read');
         const { tools } = await reader.listTools();
-        expect(tools.map((t) => t.name)).toEqual(['get_project', 'add', 'echo_raw', 'explode']);
+        expect(tools.map((t) => t.name)).toEqual(['get_project', 'add', 'echo_raw', 'fragile', 'explode']);
         const getProject = tools.find((t) => t.name === 'get_project')!;
         expect(getProject.description).toBe('Reads a project.');
         expect(getProject.annotations).toEqual(jasmine.objectContaining({ readOnlyHint: true }));
@@ -135,22 +135,34 @@ describe('flexible-mcp with the SDK client', () => {
         expect(JSON.parse(result.content[0].text)).toEqual(result.structuredContent);
     });
 
-    it('wraps plain return values, and passes raw arguments and the tool name', async () => {
+    it('keeps the tool\'s result behind an after-middleware, and passes raw arguments and the tool name', async () => {
         const c = await client('Bearer ada:');
+        const before = AuditMiddleware.calls;
         const sum: any = await c.callTool({ name: 'add', arguments: { a: 2, b: 3 } });
+        expect(sum.isError).toBeFalsy();
         expect(sum.content[0].text).toBe('5');
+        expect(AuditMiddleware.calls).toBe(before + 1);
         const raw: any = await c.callTool({ name: 'echo_raw', arguments: { anything: [1, 'x'] } });
         expect(raw.structuredContent).toEqual({ name: 'echo_raw', args: { anything: [1, 'x'] } });
     });
 
-    it('refuses invalid arguments as invalid params, before the tool runs', async () => {
+    it('answers invalid arguments as a tool error the model can correct, before the tool runs', async () => {
         const c = await client('Bearer ada:read');
-        await expectAsync(c.callTool({ name: 'get_project', arguments: {} })).toBeRejectedWith(
-            jasmine.objectContaining({ code: -32602 })
-        );
-        await expectAsync(c.callTool({ name: 'add', arguments: { a: 'two', b: 3 } })).toBeRejectedWith(
-            jasmine.objectContaining({ code: -32602 })
-        );
+        const missing: any = await c.callTool({ name: 'get_project', arguments: {} });
+        expect(missing.isError).toBe(true);
+        expect(missing.content[0].text).toMatch(/^Invalid arguments for get_project: .*projectId/);
+        const before = AuditMiddleware.calls;
+        const wrongType: any = await c.callTool({ name: 'add', arguments: { a: 'two', b: 3 } });
+        expect(wrongType.isError).toBe(true);
+        expect(AuditMiddleware.calls).toBe(before);
+    });
+
+    it('answers GET and DELETE with 405 (stateless, JSON only), and the client still works', async () => {
+        for (const method of ['GET', 'DELETE']) {
+            const response = await fetch(`${BASE}/mcp`, { method, headers: { authorization: 'Bearer ada:read', accept: 'text/event-stream' } });
+            expect(response.status).withContext(method).toBe(405);
+            expect(response.headers.get('allow')).toBe('POST');
+        }
     });
 
     it('answers a tool the caller may not use exactly like an unknown tool', async () => {
@@ -170,6 +182,18 @@ describe('flexible-mcp with the SDK client', () => {
         expect(hidden?.code).toBe(-32602);
         expect(unknown?.code).toBe(-32602);
         expect(hidden.message.replace('rename_project', 'X')).toBe(unknown.message.replace('no_such_tool', 'X'));
+    });
+
+    it('a failing filter answers a generic internal error on tools/list, never its message', async () => {
+        const c = await client('Bearer boom:read');
+        let failure: any;
+        try {
+            await c.listTools();
+        } catch (error) {
+            failure = error;
+        }
+        expect(failure?.code).toBe(-32603);
+        expect(String(failure?.message)).not.toContain('hunter2');
     });
 
     it('a write scope reaches the write tool', async () => {

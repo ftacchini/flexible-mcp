@@ -1,7 +1,7 @@
 import 'reflect-metadata';
 import { FlexibleContainer, FlexibleFilter, Type } from 'flexible-core';
-import { EXTRACTOR_KEY, ROUTE_KEY, RouteDefinition, ExtractorDefinition } from 'flexible-decorators';
-import Ajv, { ValidateFunction } from 'ajv';
+import { CONTROLLER_KEY, ControllerDefinition, EXTRACTOR_KEY, ROUTE_KEY, RouteDefinition, ExtractorDefinition } from 'flexible-decorators';
+import Ajv2020, { ValidateFunction } from 'ajv/dist/2020';
 import addFormats from 'ajv-formats';
 import { McpTool } from '../filters/mcp-tool';
 import { McpCallerFilter } from '../filters/mcp-caller-filter';
@@ -52,7 +52,8 @@ interface CallerFilterRecipe {
  * and the caller filters that decide whether a caller sees it.
  */
 export class McpToolDefinition {
-    private callerFilters?: McpCallerFilter[];
+    /** Caller filters crafted once per container (filters may have injected dependencies). */
+    private readonly callerFilters = new WeakMap<FlexibleContainer, McpCallerFilter[]>();
 
     constructor(
         public readonly description: McpToolDescription,
@@ -89,10 +90,14 @@ export class McpToolDefinition {
 
     /** Whether every caller filter of the tool allows this caller (same rule as on calls). */
     public async visibleTo(context: McpRequestContext, container: FlexibleContainer): Promise<boolean> {
-        this.callerFilters ??= this.callerFilterRecipes.map((recipe) =>
-            Object.assign(container.resolve<McpCallerFilter>(recipe.type as any), recipe.configuration)
-        );
-        for (const filter of this.callerFilters) {
+        let filters = this.callerFilters.get(container);
+        if (!filters) {
+            filters = this.callerFilterRecipes.map((recipe) =>
+                Object.assign(container.resolve<McpCallerFilter>(recipe.type as any), recipe.configuration)
+            );
+            this.callerFilters.set(container, filters);
+        }
+        for (const filter of filters) {
             if (!(await filter.allows(context))) return false;
         }
         return true;
@@ -112,17 +117,22 @@ export class McpToolCatalog {
     }
 
     public static fromControllers(controllers: readonly Type<object>[]): McpToolCatalog {
-        const ajv = new Ajv({ strict: false, allErrors: false });
+        const ajv = new Ajv2020({ allErrors: false });
         addFormats(ajv);
         const tools: McpToolDefinition[] = [];
         const seen = new Set<string>();
         for (const controller of controllers) {
+            // Same rule as flexible-decorators: only @Controller classes have routes.
+            const definitions: ControllerDefinition<FlexibleFilter | undefined>[] | undefined =
+                Reflect.getMetadata(CONTROLLER_KEY, controller);
+            if (!definitions || definitions.length === 0) continue;
+            const controllerFilters = controllerCallerFilters(controller, definitions);
             const prototype = controller.prototype;
             for (const method of Object.getOwnPropertyNames(prototype)) {
                 const routes: RouteDefinition<FlexibleFilter>[] | undefined = Reflect.getMetadata(ROUTE_KEY, prototype, method);
                 const toolRoute = routes?.find((route) => isFilterOf(route.filter, McpTool));
                 if (!routes || !toolRoute) continue;
-                const tool = readTool(ajv, controller, prototype, method, routes, toolRoute);
+                const tool = readTool(ajv, controller, prototype, method, routes, toolRoute, controllerFilters);
                 if (seen.has(tool.name)) {
                     throw new McpToolDeclarationError(`Tool "${tool.name}" is declared twice`);
                 }
@@ -151,17 +161,45 @@ export class McpToolCatalog {
     }
 }
 
+/**
+ * The class-level filter of a tools controller, which flexible-decorators puts first in every
+ * route's filter stack. Tools need one consistent rule for listing and calling, so a tools
+ * controller has exactly one @Controller, and its filter (if any) is a caller filter.
+ */
+function controllerCallerFilters(
+    controller: Type<object>,
+    definitions: ControllerDefinition<FlexibleFilter | undefined>[]
+): CallerFilterRecipe[] {
+    if (definitions.length > 1) {
+        throw new McpToolDeclarationError(`${controller.name}: a tools controller has one @Controller decorator`);
+    }
+    const [definition] = definitions;
+    if (!definition.filter) return [];
+    if (!isFilterOf(definition.filter as Type<FlexibleFilter>, McpCallerFilter)) {
+        throw new McpToolDeclarationError(
+            `${controller.name}: the @Controller filter of a tools controller must be a caller filter (McpCallerFilter)`
+        );
+    }
+    return [
+        {
+            type: definition.filter as unknown as Type<McpCallerFilter>,
+            configuration: { ...(definition.configuration ?? {}) } as Record<string, unknown>,
+        },
+    ];
+}
+
 function isFilterOf(filter: Type<FlexibleFilter> | undefined, base: Function): boolean {
     return typeof filter === 'function' && (filter === base || filter.prototype instanceof base);
 }
 
 function readTool(
-    ajv: Ajv,
+    ajv: Ajv2020,
     controller: Type<object>,
     prototype: object,
     method: string,
     routes: RouteDefinition<FlexibleFilter>[],
-    toolRoute: RouteDefinition<FlexibleFilter>
+    toolRoute: RouteDefinition<FlexibleFilter>,
+    controllerFilters: readonly CallerFilterRecipe[]
 ): McpToolDefinition {
     const options = (toolRoute.configuration ?? {}) as Partial<McpTool> & { inputSchema?: JsonSchema };
     const name = options.name ?? method;
@@ -173,12 +211,15 @@ function readTool(
         throw new McpToolDeclarationError(`${where}: a tool needs a description`);
     }
 
-    const callerFilterRecipes: CallerFilterRecipe[] = routes
-        .filter((route) => route !== toolRoute && isFilterOf(route.filter, McpCallerFilter))
-        .map((route) => ({
-            type: route.filter as unknown as Type<McpCallerFilter>,
-            configuration: { ...(route.configuration ?? {}) } as Record<string, unknown>,
-        }));
+    const callerFilterRecipes: CallerFilterRecipe[] = [
+        ...controllerFilters,
+        ...routes
+            .filter((route) => route !== toolRoute && isFilterOf(route.filter, McpCallerFilter))
+            .map((route) => ({
+                type: route.filter as unknown as Type<McpCallerFilter>,
+                configuration: { ...(route.configuration ?? {}) } as Record<string, unknown>,
+            })),
+    ];
     for (const recipe of callerFilterRecipes) {
         if (isFilterOf(recipe.type as any, McpScope)) {
             const scope = recipe.configuration.scope;
@@ -198,8 +239,14 @@ function readTool(
         if (!isFilterOf(extractor.extractor, McpArgument)) continue;
         const config = (extractor.configuration ?? {}) as Partial<McpArgument>;
         const argName = config.name ?? config.contextName;
-        if (!argName) {
-            throw new McpToolDeclarationError(`${where}: parameter ${extractor.index} needs a name`);
+        // An inferred name comes from parsing the method's source (flexible-decorators); a default
+        // value or destructuring can make it wrong, so it must look like a plain identifier.
+        const valid = config.name !== undefined ? ARGUMENT_NAME : INFERRED_ARGUMENT_NAME;
+        if (!argName || !valid.test(argName)) {
+            throw new McpToolDeclarationError(
+                `${where}: parameter ${extractor.index} needs a valid argument name` +
+                    (argName ? ` (got "${argName}"; give it a name option)` : ' (give it a name option)')
+            );
         }
         if (properties[argName]) {
             throw new McpToolDeclarationError(`${where}: argument "${argName}" is declared twice`);
@@ -255,6 +302,9 @@ function readTool(
     };
     return new McpToolDefinition(description, args, validate, callerFilterRecipes);
 }
+
+const ARGUMENT_NAME = /^[A-Za-z0-9_.-]{1,64}$/;
+const INFERRED_ARGUMENT_NAME = /^[A-Za-z_$][A-Za-z0-9_$]{0,63}$/;
 
 function argumentSchema(where: string, name: string, type: unknown, explicit: JsonSchema | undefined): JsonSchema {
     if (explicit) return { ...explicit };

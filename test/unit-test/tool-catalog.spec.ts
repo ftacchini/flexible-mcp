@@ -1,7 +1,8 @@
 import { FlexibleContainer } from 'flexible-core';
 import { Controller, Param, Route } from 'flexible-decorators';
 import { injectable } from 'tsyringe';
-import { McpArgument, McpCallerFilter, McpRequestContext, McpScope, McpTool, McpToolCatalog, McpToolDeclarationError, McpToolResult } from '../../src';
+import { McpArgument, McpCallerFilter, McpRequestContext, McpScope, McpTool, McpToolDeclarationError, McpToolResult } from '../../src';
+import { McpToolCatalog } from '../../src/tools/tool-catalog';
 import { ProjectId, ProjectTools, UtilityTools } from '../fixtures/sample-tools';
 
 const catalog = McpToolCatalog.fromControllers([ProjectTools, UtilityTools]);
@@ -19,6 +20,7 @@ describe('McpToolCatalog', () => {
             'delete_project',
             'add',
             'echo_raw',
+            'fragile',
             'explode',
         ]);
     });
@@ -98,15 +100,16 @@ describe('McpToolCatalog', () => {
         }
 
         it('lists only the tools whose scopes the caller holds; tools without McpScope are for everyone', async () => {
-            expect(await visible([])).toEqual(['add', 'echo_raw', 'explode']);
-            expect(await visible(['read'])).toEqual(['get_project', 'add', 'echo_raw', 'explode']);
-            expect(await visible(['read', 'write'])).toEqual(['get_project', 'rename_project', 'add', 'echo_raw', 'explode']);
+            expect(await visible([])).toEqual(['add', 'echo_raw', 'fragile', 'explode']);
+            expect(await visible(['read'])).toEqual(['get_project', 'add', 'echo_raw', 'fragile', 'explode']);
+            expect(await visible(['read', 'write'])).toEqual(['get_project', 'rename_project', 'add', 'echo_raw', 'fragile', 'explode']);
             expect(await visible(['read', 'write', 'admin'])).toEqual([
                 'get_project',
                 'rename_project',
                 'delete_project',
                 'add',
                 'echo_raw',
+                'fragile',
                 'explode',
             ]);
         });
@@ -130,7 +133,69 @@ describe('McpToolCatalog', () => {
         expect(await staffCatalog.visibleTo({ caller: { staff: false } }, new FlexibleContainer())).toEqual([]);
     });
 
+    it('a controller-level caller filter applies to listing too (same rule as calls)', async () => {
+        @Controller({ filter: McpScope, configuration: { scope: 'admin' } })
+        class AdminTools {
+            @Route(McpTool, { name: 'admin_tool', description: 'Admins only.' })
+            async x(): Promise<void> {}
+        }
+        const adminCatalog = McpToolCatalog.fromControllers([AdminTools]);
+        expect(await adminCatalog.visibleTo({ grantedScopes: [] }, container)).toEqual([]);
+        expect((await adminCatalog.visibleTo({ grantedScopes: ['admin'] }, container)).map((t) => t.name)).toEqual(['admin_tool']);
+    });
+
+    it('ignores classes without @Controller, as flexible-decorators does', () => {
+        class NotAController {
+            @Route(McpTool, { name: 'ghost', description: 'Never routed.' })
+            async ghost(): Promise<void> {}
+        }
+        expect(McpToolCatalog.fromControllers([NotAController as any]).all()).toEqual([]);
+    });
+
     describe('declaration errors (at build time)', () => {
+        it('a non-caller filter on a tools controller, or two @Controller decorators', () => {
+            class OtherFilter {
+                staticRouting = {};
+            }
+            expect(
+                controllerWith(() => {
+                    @Controller({ filter: OtherFilter as any })
+                    class Filtered {
+                        @Route(McpTool, { name: 'x', description: 'X.' })
+                        async x(): Promise<void> {}
+                    }
+                    return Filtered;
+                })
+            ).toThrowError(McpToolDeclarationError, /must be a caller filter/);
+            expect(
+                controllerWith(() => {
+                    @Controller()
+                    @Controller()
+                    class Twice {
+                        @Route(McpTool, { name: 'x', description: 'X.' })
+                        async x(): Promise<void> {}
+                    }
+                    return Twice;
+                })
+            ).toThrowError(McpToolDeclarationError, /one @Controller/);
+        });
+
+        it('an inferred argument name that is not an identifier (a default value fooled the parser)', () => {
+            expect(
+                controllerWith(() => {
+                    @Controller()
+                    class Defaults {
+                        @Route(McpTool, { name: 'x', description: 'X.' })
+                        async x(
+                            @Param(McpArgument) limit: number = Math.min(1, 2),
+                            @Param(McpArgument) other: number
+                        ): Promise<void> {}
+                    }
+                    return Defaults;
+                })
+            ).toThrowError(McpToolDeclarationError, /valid argument name/);
+        });
+
         it('a tool without a description', () => {
             expect(
                 controllerWith(() => {

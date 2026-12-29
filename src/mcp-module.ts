@@ -16,6 +16,7 @@ import { McpInvalidArgumentsError, McpToolCatalog, McpToolDescription } from './
 import { McpToolResult } from './tools/mcp-tool-result';
 import { McpHttpResponse } from './responses/mcp-http-response';
 import { McpUnauthorizedResponse } from './responses/mcp-unauthorized-response';
+import { McpMethodNotAllowedResponse } from './responses/mcp-method-not-allowed-response';
 import { ProtectedResourceMetadata, ProtectedResource, protectedResourceMetadata } from './protected-resource';
 import { McpCallRefused } from './mcp-call-refused';
 
@@ -74,10 +75,17 @@ export class McpModule {
      * `context` what the outer layer knows about the caller. The returned response lets the SDK
      * write the JSON-RPC answer.
      */
-    public handle(event: FlexibleEvent, context: McpRequestContext = NO_CONTEXT): McpHttpResponse {
+    public handle(
+        event: FlexibleEvent,
+        context: McpRequestContext = NO_CONTEXT
+    ): McpHttpResponse | McpMethodNotAllowedResponse {
         const request = (event as any)?.data?.request;
         if (!request) {
             throw new Error('McpModule.handle needs the HTTP event of flexible-http (event.data.request)');
+        }
+        // Stateless JSON mode: no server-sent event stream (GET) and no session to end (DELETE).
+        if (String(request.method).toUpperCase() !== 'POST') {
+            return new McpMethodNotAllowedResponse();
         }
         return new McpHttpResponse(this, request, request.body, context);
     }
@@ -109,8 +117,9 @@ export class McpModule {
     /**
      * Runs one `tools/call`. An unknown tool, or one the caller may not see, is refused the same
      * way (`unknown_tool`), so a caller can't probe for tools it isn't allowed to use. Arguments
-     * that don't fit the input schema are refused (`invalid_arguments`). A tool that throws answers
-     * a generic tool error; the error is logged, never sent.
+     * that don't fit the input schema answer a tool error naming the problem (so the model can
+     * correct the call); the tool doesn't run. A tool that throws answers a generic tool error; the
+     * error is logged, never sent.
      */
     public async callTool(
         name: string,
@@ -127,7 +136,7 @@ export class McpModule {
             args = tool.parseArguments(rawArguments);
         } catch (error) {
             if (error instanceof McpInvalidArgumentsError) {
-                throw new McpCallRefused('invalid_arguments', error.message);
+                return McpToolResult.error(error.message);
             }
             throw error;
         }
@@ -136,7 +145,7 @@ export class McpModule {
         try {
             responses = await this.source.dispatch(new McpToolEvent(name, args, raw, context, undefined, signal));
         } catch (error) {
-            this.logger()?.error('MCP tool failed', { tool: name, error: describe(error) });
+            this.reportError('MCP tool failed', error, { tool: name });
             return McpToolResult.error(`The tool ${name} failed`);
         }
         return this.resultOf(name, responses);
@@ -149,16 +158,21 @@ export class McpModule {
         }
         const error = responses.flatMap((r) => r.errorStack ?? []).find((e) => e !== undefined && e !== null);
         if (error !== undefined) {
-            this.logger()?.error('MCP tool failed', { tool: name, error: describe(error) });
+            this.reportError('MCP tool failed', error, { tool: name });
             return McpToolResult.error(`The tool ${name} failed`);
         }
+        // The pipeline's response stack also holds what before/after middleware returned, so the
+        // tool's answer is told apart by its type: the last McpToolResult wins.
         const values = responses.flatMap((r) => r.responseStack ?? []);
         const result = [...values].reverse().find((value) => value instanceof McpToolResult);
         if (result) return result as McpToolResult;
-        const last = values[values.length - 1];
-        if (typeof last === 'string') return McpToolResult.text(last);
-        if (last !== undefined) return McpToolResult.json(last);
-        return McpToolResult.error(`The tool ${name} answered nothing`);
+        this.reportError('MCP tool answered no McpToolResult', undefined, { tool: name });
+        return McpToolResult.error(`The tool ${name} failed`);
+    }
+
+    /** Logs an error of the MCP layer (never sent to the client). */
+    public reportError(message: string, error: unknown, details: Record<string, unknown> = {}): void {
+        this.logger()?.error(message, { ...details, ...(error !== undefined ? { error: describe(error) } : {}) });
     }
 
     private logger(): FlexibleLogger | undefined {
@@ -169,6 +183,16 @@ export class McpModule {
         } catch {
             return undefined;
         }
+    }
+}
+
+function isHttpUrl(value: string): boolean {
+    if (/["\\\s]/.test(value)) return false;
+    try {
+        const url = new URL(value);
+        return url.protocol === 'https:' || url.protocol === 'http:';
+    } catch {
+        return false;
     }
 }
 
@@ -209,6 +233,14 @@ export class McpModuleBuilder {
 
     /** Publishes the server as an OAuth protected resource (RFC 9728). */
     public withProtectedResource(resource: ProtectedResource): this {
+        for (const [field, value] of [
+            ['resource', resource.resource],
+            ['metadataUrl', resource.metadataUrl],
+        ] as const) {
+            if (value !== undefined && !isHttpUrl(value)) {
+                throw new Error(`Protected resource ${field} must be an absolute http(s) URL without quotes or spaces`);
+            }
+        }
         this.resource = resource;
         return this;
     }
