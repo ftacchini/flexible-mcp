@@ -1,0 +1,5 @@
+node_modules/
+dist/
+dts/
+*.log
+.DS_Store
