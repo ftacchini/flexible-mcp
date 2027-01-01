@@ -144,9 +144,45 @@ Declaration mistakes fail at `build()`, not at the first call: no description, a
 - `McpArguments`: all arguments as sent.
 - `McpToolName`: the tool's name.
 - `McpCaller`: the `caller` the outer layer passed to `handle`.
+- `McpCancellation`: the call's `AbortSignal`, aborted when the client goes away (the HTTP connection closes) before the tool answers; pass it to outgoing requests. A call without one gets a signal that never aborts.
 - `McpToolResult.text(text)`, `McpToolResult.json(value)` (a plain object is also sent as `structuredContent`), `McpToolResult.error(message)` (`isError: true`, a tool failure the model can read).
+- `McpToolResult.of({ content, isError?, structuredContent?, _meta? })`: a result another MCP server answered, passed through unchanged (images, resource links and any other content blocks). Only the outer shape is checked; anything else throws `McpInvalidToolResultError`.
 
 A tool method returns an `McpToolResult`; middleware may run before and after it (the last `McpToolResult` in the pipeline's responses is the answer). A method that throws, or answers no `McpToolResult`, answers `The tool <name> failed`; the error is logged, never sent. Calling an unknown tool, or one the caller may not use, is a JSON-RPC invalid-params error (`Unknown tool: <name>`).
+
+## Dynamic tools: known per request, not in code
+Some servers offer tools they only learn per request, for example the operations of servers a user has connected. Declare one route for them, naming a resolver:
+```ts
+@injectable()
+export class ConnectedTools implements McpToolResolver {
+  /** tools/list: may be slow (it can ask other services). */
+  async list(context: McpRequestContext): Promise<McpDynamicToolDescription[]> { /* ... */ }
+  /** tools/call routing: must be cheap (no remote calls); runs for every undeclared name. */
+  offers(name: string, context: McpRequestContext): boolean { /* ... */ }
+}
+
+@Controller({ singleton: true })
+export class ConnectedToolsController {
+  @Route(McpDynamicTools, { resolver: ConnectedTools })
+  @Route(McpScope, { scope: 'read' })
+  async call(
+    @Param(McpCaller) caller: User,
+    @Param(McpToolName) name: string,
+    @Param(McpArguments) args: Record<string, unknown>,
+    @Param(McpCancellation) signal: AbortSignal,
+  ): Promise<McpToolResult> {
+    return McpToolResult.of(await connected.call(caller, name, args, signal));
+  }
+}
+```
+- **Listing:** `tools/list` answers the declared tools, then each resolver's `list(context)` in declaration order, when the route's caller filters allow the caller. Entries are listed as given (their `inputSchema` is never rewritten or compiled). An entry whose name is declared or already listed, isn't a valid tool name, or whose `inputSchema` isn't an object schema is dropped and logged. A resolver whose `list` throws is left out and logged; the rest are listed.
+- **Calling:** a declared name runs its `@McpTool` method and never asks a resolver. For any other name, flexible-mcp asks every resolver the caller may use whether it `offers` the name, before anything runs: none → `Unknown tool`; exactly one → that route, and only that route, runs; more than one → a tool error (`offered more than once`) and nothing runs, since a tool call must never run twice. Any number of dynamic routes is allowed; a resolver class is named by one route.
+- **Arguments** of dynamic tools are only checked to be an object: the server behind the tool validates them (third-party schemas may use other JSON Schema dialects, and two validators can disagree).
+- Dynamic calls go through Flexible's pipeline like declared tools: route filters, middleware, extractors, and the same generic error for a method that throws.
+- A dynamic route has no `McpArgument` parameters (read them with `McpArguments`) and isn't also an `McpTool`; both fail at `build()`, as does a route without a resolver.
+
+## Request handling
+`handle(event, context)` answers stateless Streamable HTTP with JSON (GET and DELETE answer 405). When the outer layer left the body unparsed, the module reads it with a size cap (`withMaxBodyBytes`, 1 MiB by default): a larger body answers 413, a body that isn't JSON answers 400 with -32700. A body the outer layer parsed is used as is. A JSON-RPC batch (an array body) answers 400 with -32600 before any tool runs: MCP removed batching in 2025-06-18, and one request must not run many tool calls. Each call's tool event carries the JSON-RPC request id (`event.requestId`) and the cancellation signal.
 
 ## Who sees and calls a tool: caller filters
 
@@ -169,6 +205,10 @@ export class StaffOnly extends McpCallerFilter {
 ```
 
 Scope names are your app's: publish them with `withProtectedResource({ scopesSupported })` (OAuth 2.0 Protected Resource Metadata, RFC 9728).
+
+## Changes in 0.2.0
+- Dynamic tools (`McpDynamicTools`, `McpToolResolver`), `McpToolResult.of`, `McpCancellation`, `withMaxBodyBytes`, batches refused.
+- Breaking: `McpToolEvent`'s constructor takes an options object (`{ requestId, cancellationToken, dynamicTools }`) after the context, instead of two positional arguments; `McpToolResult.content` is a list of `McpContentBlock` (any block type), no longer only text blocks; `McpModule.listTools` answers `McpToolDescription | McpDynamicToolDescription` entries.
 
 ## Not covered (yet)
 

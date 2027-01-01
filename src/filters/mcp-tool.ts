@@ -42,7 +42,7 @@ export class McpTool implements FlexibleFilter {
     }
 
     public get staticRouting(): RouteData<McpToolEventProperties> {
-        return { eventType: McpToolEvent.EventType, tool: this.toolName };
+        return { eventType: McpToolEvent.EventType, tool: this.toolName } as RouteData<McpToolEventProperties>;
     }
 
     public async filterEvent(event: McpToolEvent): Promise<boolean> {

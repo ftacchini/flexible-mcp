@@ -10,6 +10,8 @@ import {
 import { McpToolEvent } from './mcp-tool-event';
 import { McpTool } from './filters/mcp-tool';
 import { McpScope } from './filters/mcp-scope';
+import { McpDynamicTools } from './filters/mcp-dynamic-tools';
+import { McpCancellation } from './extractors/mcp-cancellation';
 import { McpArgument } from './extractors/mcp-argument';
 import { McpArguments } from './extractors/mcp-arguments';
 import { McpToolName } from './extractors/mcp-tool-name';
@@ -22,8 +24,8 @@ import { McpCaller } from './extractors/mcp-caller';
  */
 export class McpEventSource implements FlexibleEventSource {
     public readonly availableEventTypes = [McpToolEvent.EventType];
-    public readonly filters: Type<FlexibleFilter>[] = [McpTool, McpScope];
-    public readonly extractors: Type<FlexibleExtractor>[] = [McpArgument, McpArguments, McpToolName, McpCaller];
+    public readonly filters: Type<FlexibleFilter>[] = [McpTool, McpScope, McpDynamicTools];
+    public readonly extractors: Type<FlexibleExtractor>[] = [McpArgument, McpArguments, McpToolName, McpCaller, McpCancellation];
 
     private handler?: (event: McpToolEvent) => Promise<FlexibleResponse[]>;
     private running = false;

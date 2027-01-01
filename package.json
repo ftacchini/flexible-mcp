@@ -1,6 +1,6 @@
 {
   "name": "flexible-mcp",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Model Context Protocol (MCP) tools servers for the Flexible framework, built on the official MCP TypeScript SDK",
   "main": "dist/src/index.js",
   "typings": "./dts/src/index.d.ts",

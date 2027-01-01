@@ -12,7 +12,8 @@ import { DecoratorsFrameworkModule, ExplicitControllerLoader } from 'flexible-de
 import { McpEventSource, McpEventSourceModule } from './mcp-event-source';
 import { McpToolEvent } from './mcp-tool-event';
 import { McpRequestContext, NO_CONTEXT } from './mcp-request-context';
-import { McpInvalidArgumentsError, McpToolCatalog, McpToolDescription } from './tools/tool-catalog';
+import { McpDynamicToolsDefinition, McpInvalidArgumentsError, McpToolCatalog, McpToolDescription } from './tools/tool-catalog';
+import { McpDynamicToolDescription } from './tools/mcp-tool-resolver';
 import { McpToolResult } from './tools/mcp-tool-result';
 import { McpHttpResponse } from './responses/mcp-http-response';
 import { McpUnauthorizedResponse } from './responses/mcp-unauthorized-response';
@@ -59,7 +60,9 @@ export class McpModule {
         private readonly source: McpEventSource,
         private readonly toolsApp: FlexibleApp,
         private readonly toolsContainer: FlexibleContainer,
-        private readonly resource?: ProtectedResource
+        private readonly resource?: ProtectedResource,
+        /** The largest request body read (bytes); larger bodies answer 413. */
+        public readonly maxBodyBytes: number = DEFAULT_MAX_BODY_BYTES
     ) {}
 
     /** Starts the tools app. Call it once at startup, like any other layer of a composed app. */
@@ -110,9 +113,44 @@ export class McpModule {
         return protectedResourceMetadata(this.resource);
     }
 
-    /** The tools this caller sees (`tools/list`). */
-    public async listTools(context: McpRequestContext): Promise<McpToolDescription[]> {
-        return this.catalog.visibleTo(context, this.toolsContainer);
+    /**
+     * The tools this caller sees (`tools/list`): the declared tools, then each dynamic tools
+     * route's resolver list in declaration order. A dynamic entry whose name is declared or
+     * already listed, isn't a valid tool name, or has no object input schema is dropped (logged).
+     * A resolver that fails is left out (logged); the rest are listed.
+     */
+    public async listTools(context: McpRequestContext): Promise<(McpToolDescription | McpDynamicToolDescription)[]> {
+        const listed: (McpToolDescription | McpDynamicToolDescription)[] = await this.catalog.visibleTo(context, this.toolsContainer);
+        if (this.catalog.dynamic.length === 0) return listed;
+        const names = new Set(listed.map((tool) => tool.name));
+        const lists = await Promise.all(
+            this.catalog.dynamic.map(async (route) => {
+                try {
+                    if (!(await route.visibleTo(context, this.toolsContainer))) return [];
+                    return (await route.resolver(this.toolsContainer).list(context)) ?? [];
+                } catch (error) {
+                    this.reportError('MCP dynamic tools could not be listed', error, { route: route.where });
+                    return [];
+                }
+            })
+        );
+        lists.forEach((entries, index) => {
+            const route = this.catalog.dynamic[index];
+            for (const entry of Array.isArray(entries) ? entries : []) {
+                const problem = dynamicEntryProblem(entry, names);
+                if (problem) {
+                    this.reportWarning('MCP dynamic tool dropped from tools/list', {
+                        route: route.where,
+                        tool: typeof entry?.name === 'string' ? entry.name.slice(0, 128) : undefined,
+                        problem,
+                    });
+                    continue;
+                }
+                names.add(entry.name);
+                listed.push({ ...entry });
+            }
+        });
+        return listed;
     }
 
     /**
@@ -126,10 +164,14 @@ export class McpModule {
         name: string,
         rawArguments: unknown,
         context: McpRequestContext,
-        signal?: AbortSignal
+        signal?: AbortSignal,
+        requestId?: string
     ): Promise<McpToolResult> {
         const tool = this.catalog.get(name);
-        if (!tool || !(await tool.visibleTo(context, this.toolsContainer))) {
+        if (!tool) {
+            return this.callDynamicTool(name, rawArguments, context, signal, requestId);
+        }
+        if (!(await tool.visibleTo(context, this.toolsContainer))) {
             throw new McpCallRefused('unknown_tool', `Unknown tool: ${name}`);
         }
         let args: Record<string, unknown>;
@@ -144,7 +186,65 @@ export class McpModule {
         const raw = (rawArguments ?? {}) as Record<string, unknown>;
         let responses: FlexibleResponse[];
         try {
-            responses = await this.source.dispatch(new McpToolEvent(name, args, raw, context, undefined, signal));
+            responses = await this.source.dispatch(
+                new McpToolEvent(name, args, raw, context, { requestId, cancellationToken: signal })
+            );
+        } catch (error) {
+            this.reportError('MCP tool failed', error, { tool: name });
+            return McpToolResult.error(`The tool ${name} failed`);
+        }
+        return this.resultOf(name, responses);
+    }
+
+    /**
+     * A name no `@McpTool` declares: every dynamic tools route the caller may use is asked whether
+     * its resolver offers it, before anything runs. None → refused like an unknown tool; more
+     * than one → a tool error and nothing runs (a call must never run twice); exactly one → sent
+     * to that route only. Arguments are only checked to be an object.
+     */
+    private async callDynamicTool(
+        name: string,
+        rawArguments: unknown,
+        context: McpRequestContext,
+        signal: AbortSignal | undefined,
+        requestId: string | undefined
+    ): Promise<McpToolResult> {
+        if (this.catalog.dynamic.length === 0 || !VALID_TOOL_NAME.test(name)) {
+            throw new McpCallRefused('unknown_tool', `Unknown tool: ${name}`);
+        }
+        let claims: McpDynamicToolsDefinition[];
+        try {
+            const answers = await Promise.all(
+                this.catalog.dynamic.map(async (route) =>
+                    (await route.visibleTo(context, this.toolsContainer)) &&
+                    (await route.resolver(this.toolsContainer).offers(name, context)) === true
+                )
+            );
+            claims = this.catalog.dynamic.filter((_, index) => answers[index]);
+        } catch (error) {
+            this.reportError('MCP dynamic tool could not be resolved', error, { tool: name });
+            return McpToolResult.error(`The tool ${name} failed`);
+        }
+        if (claims.length === 0) {
+            throw new McpCallRefused('unknown_tool', `Unknown tool: ${name}`);
+        }
+        if (claims.length > 1) {
+            this.reportWarning('MCP dynamic tool offered by more than one resolver; not called', {
+                tool: name,
+                routes: claims.map((route) => route.where),
+            });
+            return McpToolResult.error(`The tool ${name} is offered more than once, so it was not called`);
+        }
+        const raw = rawArguments ?? {};
+        if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+            return McpToolResult.error(`Invalid arguments for ${name}: must be an object`);
+        }
+        const args = raw as Record<string, unknown>;
+        let responses: FlexibleResponse[];
+        try {
+            responses = await this.source.dispatch(
+                new McpToolEvent(name, args, args, context, { requestId, cancellationToken: signal, dynamicTools: claims[0].key })
+            );
         } catch (error) {
             this.reportError('MCP tool failed', error, { tool: name });
             return McpToolResult.error(`The tool ${name} failed`);
@@ -171,6 +271,11 @@ export class McpModule {
         return McpToolResult.error(`The tool ${name} failed`);
     }
 
+    /** @internal Logs a warning of the MCP layer. */
+    public reportWarning(message: string, details: Record<string, unknown> = {}): void {
+        this.logger()?.warning(message, details);
+    }
+
     /** @internal Logs an error of the MCP layer (never sent to the client). */
     public reportError(message: string, error: unknown, details: Record<string, unknown> = {}): void {
         this.logger()?.error(message, { ...details, ...(error !== undefined ? { error: describe(error) } : {}) });
@@ -185,6 +290,23 @@ export class McpModule {
             return undefined;
         }
     }
+}
+
+/** The largest request body read by default (1 MiB). */
+export const DEFAULT_MAX_BODY_BYTES = 1024 * 1024;
+const VALID_TOOL_NAME = /^[A-Za-z0-9_.-]{1,128}$/;
+
+/** Why a resolver's entry can't be listed, or undefined when it can. */
+function dynamicEntryProblem(entry: any, names: ReadonlySet<string>): string | undefined {
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) return 'not an object';
+    if (typeof entry.name !== 'string' || !VALID_TOOL_NAME.test(entry.name)) return 'invalid name';
+    if (names.has(entry.name)) return 'name already listed';
+    const schema = entry.inputSchema;
+    if (schema === null || typeof schema !== 'object' || Array.isArray(schema) || schema.type !== 'object') {
+        return 'input schema is not an object schema';
+    }
+    if (entry.description !== undefined && typeof entry.description !== 'string') return 'description is not a string';
+    return undefined;
 }
 
 function isHttpUrl(value: string): boolean {
@@ -209,6 +331,7 @@ export class McpModuleBuilder {
     private parent?: FlexibleContainer;
     private loggerModule?: FlexibleLoggerModule;
     private resource?: ProtectedResource;
+    private maxBodyBytes = DEFAULT_MAX_BODY_BYTES;
 
     public withServerInfo(info: McpServerInfo): this {
         this.serverInfo = info;
@@ -229,6 +352,18 @@ export class McpModuleBuilder {
 
     public withLogger(logger: FlexibleLoggerModule): this {
         this.loggerModule = logger;
+        return this;
+    }
+
+    /**
+     * The largest request body the module reads when the outer layer left the body unparsed
+     * (default 1 MiB); a larger one answers 413. A body the outer layer parsed is used as is.
+     */
+    public withMaxBodyBytes(bytes: number): this {
+        if (!Number.isInteger(bytes) || bytes < 1) {
+            throw new Error('withMaxBodyBytes needs a positive whole number of bytes');
+        }
+        this.maxBodyBytes = bytes;
         return this;
     }
 
@@ -266,6 +401,6 @@ export class McpModuleBuilder {
             );
         if (this.loggerModule) builder.withLogger(this.loggerModule);
         const toolsApp = builder.createApp();
-        return new McpModule(this.serverInfo, catalog, source, toolsApp, container, this.resource);
+        return new McpModule(this.serverInfo, catalog, source, toolsApp, container, this.resource, this.maxBodyBytes);
     }
 }
