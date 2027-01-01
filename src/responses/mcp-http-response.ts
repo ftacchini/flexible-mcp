@@ -2,10 +2,30 @@ import type { NextFunction, Request, Response } from 'express';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { CallToolRequestSchema, ErrorCode, ListToolsRequestSchema, McpError } from '@modelcontextprotocol/sdk/types.js';
-import { isJsonContentType } from '@modelcontextprotocol/sdk/shared/mediaType.js';
 import type { McpModule } from '../mcp-module';
 import { McpCallRefused } from '../mcp-call-refused';
 import { McpRequestContext } from '../mcp-request-context';
+
+/**
+ * The SDK's own Content-Type rule (`shared/mediaType.js`, not a public export, so it may move in a
+ * later 1.x). Without it, the media type before any parameter, lowercased. Either way a wrong
+ * guess is safe: a request the SDK refuses after all gets a checked body, one it accepts after
+ * all gets an empty one.
+ */
+const sdkIsJsonContentType: ((header: string | undefined) => boolean) | undefined = (() => {
+    try {
+        // eslint-disable-next-line @typescript-eslint/no-var-requires
+        const found = require('@modelcontextprotocol/sdk/shared/mediaType.js').isJsonContentType;
+        return typeof found === 'function' ? found : undefined;
+    } catch {
+        return undefined;
+    }
+})();
+
+function isJsonContentType(header: string | undefined): boolean {
+    if (sdkIsJsonContentType) return sdkIsJsonContentType(header);
+    return (header?.split(';', 1)[0] ?? '').trim().toLowerCase() === 'application/json';
+}
 
 type Body = { ok: true; value: unknown } | { ok: false; status: number; code: number; message: string };
 

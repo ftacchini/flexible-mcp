@@ -332,6 +332,15 @@ describe('flexible-mcp dynamic tools with the SDK client', () => {
         expect(ConnectedToolsController.calls).toEqual([]);
     });
 
+    it('pins the SDK\'s Accept rule: JSON alone is refused with 406 (an SDK change must update sdkChecksFirst)', async () => {
+        const response = await fetch(`${BASE}/mcp`, {
+            method: 'POST',
+            headers: { ...rpcHeaders, accept: 'application/json' },
+            body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+        });
+        expect(response.status).toBe(406);
+    });
+
     it('a Content-Type that only mentions JSON in a parameter gets the SDK\'s 415, batch or not', async () => {
         const response = await fetch(`${BASE}/mcp`, {
             method: 'POST',
