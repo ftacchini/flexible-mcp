@@ -309,6 +309,38 @@ describe('flexible-mcp dynamic tools with the SDK client', () => {
         expect(wrongAccept.status).toBe(406);
     });
 
+    it('a Content-Type the SDK accepts in another case or with parameters still gets the batch and size checks', async () => {
+        const call = { jsonrpc: '2.0', method: 'tools/call', params: { name: 'remote__echo', arguments: {} } };
+        for (const contentType of ['Application/JSON', 'application/JSON; charset=utf-8', ' application/json ;charset=utf-8']) {
+            const batch = await fetch(`${BASE}/mcp`, {
+                method: 'POST',
+                headers: { ...rpcHeaders, 'content-type': contentType },
+                body: JSON.stringify([
+                    { ...call, id: 1 },
+                    { ...call, id: 2 },
+                ]),
+            });
+            expect(batch.status).withContext(contentType).toBe(400);
+            expect(((await batch.json()) as any).error.code).withContext(contentType).toBe(-32600);
+            const big = await fetch(`${BASE}/mcp`, {
+                method: 'POST',
+                headers: { ...rpcHeaders, 'content-type': contentType },
+                body: JSON.stringify({ ...call, id: 3, params: { ...call.params, arguments: { text: 'x'.repeat(MAX_BODY) } } }),
+            });
+            expect(big.status).withContext(contentType).toBe(413);
+        }
+        expect(ConnectedToolsController.calls).toEqual([]);
+    });
+
+    it('a Content-Type that only mentions JSON in a parameter gets the SDK\'s 415, batch or not', async () => {
+        const response = await fetch(`${BASE}/mcp`, {
+            method: 'POST',
+            headers: { ...rpcHeaders, 'content-type': 'text/plain; x=application/json' },
+            body: JSON.stringify([{ jsonrpc: '2.0', id: 1, method: 'tools/list' }]),
+        });
+        expect(response.status).toBe(415);
+    });
+
     it('answers a body just under the cap', async () => {
         const text = 'x'.repeat(MAX_BODY - 200);
         const result: any = await (await client()).callTool({ name: 'remote__echo', arguments: { text } });

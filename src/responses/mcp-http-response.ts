@@ -2,6 +2,7 @@ import type { NextFunction, Request, Response } from 'express';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { CallToolRequestSchema, ErrorCode, ListToolsRequestSchema, McpError } from '@modelcontextprotocol/sdk/types.js';
+import { isJsonContentType } from '@modelcontextprotocol/sdk/shared/mediaType.js';
 import type { McpModule } from '../mcp-module';
 import { McpCallRefused } from '../mcp-call-refused';
 import { McpRequestContext } from '../mcp-request-context';
@@ -30,7 +31,9 @@ export class McpHttpResponse {
     ) {}
 
     public async writeToHttpResponse(response: Response, next: NextFunction): Promise<void> {
-        const body = this.sdkChecksFirst() ? { ok: true as const, value: this.body } : await this.readBody();
+        // When the SDK will refuse the request by its headers, it gets an empty body: should it
+        // accept after all, the request fails closed instead of skipping the checks below.
+        const body = this.sdkChecksFirst() ? { ok: true as const, value: {} } : await this.readBody();
         if (!body.ok) {
             if (body.status === 413) {
                 // The rest of the body is left unread: don't keep the connection for another request.
@@ -91,9 +94,14 @@ export class McpHttpResponse {
      * the SDK refuses (406, 415) gets that answer before the body is read or checked.
      */
     private sdkChecksFirst(): boolean {
+        // The SDK's own rules: Accept by substring, Content-Type by parsed media type.
         const accept = String(this.request.headers?.accept ?? '');
-        const contentType = String(this.request.headers?.['content-type'] ?? '');
-        return !(accept.includes('application/json') && accept.includes('text/event-stream') && contentType.includes('application/json'));
+        const contentType = this.request.headers?.['content-type'];
+        return !(
+            accept.includes('application/json') &&
+            accept.includes('text/event-stream') &&
+            isJsonContentType(typeof contentType === 'string' ? contentType : undefined)
+        );
     }
 
     /**

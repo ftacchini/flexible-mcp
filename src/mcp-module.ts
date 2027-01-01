@@ -21,6 +21,7 @@ import { McpMethodNotAllowedResponse } from './responses/mcp-method-not-allowed-
 import { ProtectedResourceMetadata, ProtectedResource, protectedResourceMetadata } from './protected-resource';
 import { McpCallRefused } from './mcp-call-refused';
 import { ToolSchema } from '@modelcontextprotocol/sdk/types.js';
+import { AjvJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/ajv-provider.js';
 
 /** Who the server says it is in `initialize`. */
 export interface McpServerInfo {
@@ -77,7 +78,11 @@ export class McpModule {
             try {
                 route.resolver(this.toolsContainer);
             } catch (error) {
-                await this.toolsApp.stop();
+                try {
+                    await this.toolsApp.stop();
+                } catch (stopError) {
+                    this.reportError('MCP tools app could not be stopped after a failed start', stopError);
+                }
                 throw new Error(`${route.where}: its resolver ${route.resolverName} could not be resolved: ${describe(error)}`);
             }
         }
@@ -153,10 +158,13 @@ export class McpModule {
                 }
             })
         );
+        // One compiler per listing (the SDK client's own), so compiled schemas don't pile up.
+        let outputSchemas: AjvJsonSchemaValidator | undefined;
+        const compiler = () => (outputSchemas ??= new AjvJsonSchemaValidator());
         lists.forEach((entries, index) => {
             const route = this.catalog.dynamic[index];
             for (const entry of Array.isArray(entries) ? entries : []) {
-                const checked = checkedDynamicEntry(entry, names);
+                const checked = checkedDynamicEntry(entry, names, compiler);
                 if (typeof checked === 'string') {
                     this.reportWarning('MCP dynamic tool dropped from tools/list', {
                         route: route.where,
@@ -322,7 +330,11 @@ const NEVER_ABORTED = new AbortController().signal;
  * input schema's own keywords), or why it can't be. `execution` is removed: this server runs no
  * tasks, so a tool can't require them.
  */
-function checkedDynamicEntry(entry: unknown, names: ReadonlySet<string>): McpDynamicToolDescription | string {
+function checkedDynamicEntry(
+    entry: unknown,
+    names: ReadonlySet<string>,
+    compiler: () => AjvJsonSchemaValidator
+): McpDynamicToolDescription | string {
     if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) return 'not an object';
     const { execution: _tasks, ...rest } = entry as Record<string, unknown>;
     if (typeof rest.name !== 'string' || !VALID_TOOL_NAME.test(rest.name)) return 'invalid name';
@@ -332,8 +344,19 @@ function checkedDynamicEntry(entry: unknown, names: ReadonlySet<string>): McpDyn
         const issue = parsed.error.issues[0];
         return `not a valid MCP tool (${issue?.path?.join('.') || 'entry'}: ${issue?.message ?? 'invalid'})`;
     }
+    const outputSchema = (parsed.data as { outputSchema?: unknown }).outputSchema;
+    if (outputSchema !== undefined) {
+        // The SDK client compiles every listed output schema and fails the whole listing on one
+        // that doesn't compile: check it the same way here.
+        try {
+            compiler().getValidator(outputSchema as any);
+        } catch (error) {
+            return `output schema does not compile (${error instanceof Error ? error.message.slice(0, 200) : 'invalid'})`;
+        }
+    }
     return parsed.data as unknown as McpDynamicToolDescription;
 }
+
 
 function isHttpUrl(value: string): boolean {
     if (/["\\\s]/.test(value)) return false;

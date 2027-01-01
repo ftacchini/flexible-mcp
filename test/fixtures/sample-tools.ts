@@ -159,6 +159,13 @@ export class ConnectedTools implements McpToolResolver {
             { name: 'remote__not_object', description: 'Schema is not an object schema.', inputSchema: { type: 'string' } },
             // A third-party entry the SDK client would choke on: dropped, the rest still listed.
             { name: 'remote__bad_output', description: 'Broken output schema.', inputSchema: { type: 'object' }, outputSchema: { type: 'array' } },
+            // Passes the SDK's shape check, but its output schema doesn't compile (the SDK client would throw).
+            {
+                name: 'remote__bad_compile',
+                description: 'Output schema with an unknown type.',
+                inputSchema: { type: 'object' },
+                outputSchema: { type: 'object', properties: { a: { type: 'nope' } } },
+            },
             // Named like a declared tool a read-only caller can't see: dropped (it could never be called).
             { name: 'rename_project', description: 'Clashes with a hidden declared tool.', inputSchema: { type: 'object' } },
             // Tasks aren't supported: listed without `execution`.
