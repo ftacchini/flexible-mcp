@@ -26,8 +26,12 @@ export interface McpDynamicToolDescription {
  *
  * Two resolvers must not offer the same name: flexible-mcp refuses such a call rather than run
  * it twice.
+ *
+ * A resolver is resolved once per module (at `run()`), so whatever it knows about a request
+ * comes through `context` (the caller the outer layer passed), never from its own fields.
  */
 export interface McpToolResolver {
-    list(context: McpRequestContext): Promise<readonly McpDynamicToolDescription[]>;
+    /** `signal` aborts when the client goes away; pass it to the requests the listing makes. */
+    list(context: McpRequestContext, signal: AbortSignal): Promise<readonly McpDynamicToolDescription[]>;
     offers(name: string, context: McpRequestContext): Promise<boolean> | boolean;
 }

@@ -1,5 +1,5 @@
 import { AfterExecution, Controller, Param, Route } from 'flexible-decorators';
-import { injectable } from 'tsyringe';
+import { inject, injectable } from 'tsyringe';
 import {
     McpCallerFilter,
     McpRequestContext,
@@ -157,12 +157,18 @@ export class ConnectedTools implements McpToolResolver {
             { name: 'remote__echo', description: 'A duplicate.', inputSchema: { type: 'object' } },
             { name: 'bad name!', description: 'Not a tool name.', inputSchema: { type: 'object' } },
             { name: 'remote__not_object', description: 'Schema is not an object schema.', inputSchema: { type: 'string' } },
+            // A third-party entry the SDK client would choke on: dropped, the rest still listed.
+            { name: 'remote__bad_output', description: 'Broken output schema.', inputSchema: { type: 'object' }, outputSchema: { type: 'array' } },
+            // Named like a declared tool a read-only caller can't see: dropped (it could never be called).
+            { name: 'rename_project', description: 'Clashes with a hidden declared tool.', inputSchema: { type: 'object' } },
+            // Tasks aren't supported: listed without `execution`.
+            { name: 'remote__tasky', description: 'Asks for tasks.', inputSchema: { type: 'object' }, execution: { taskSupport: 'required' } },
         ];
     }
 
     offers(name: string): boolean {
         ConnectedTools.offerCalls++;
-        return ['remote__echo', 'remote__image', 'remote__slow', 'remote__fail', 'shared__tool'].includes(name);
+        return ['remote__echo', 'remote__image', 'remote__slow', 'remote__fail', 'remote__tasky', 'shared__tool'].includes(name);
     }
 }
 
@@ -247,6 +253,51 @@ export class PartnerToolsController {
 @Controller({ singleton: true })
 export class BrokenToolsController {
     @Route(McpDynamicTools, { resolver: BrokenTools })
+    async call(): Promise<McpToolResult> {
+        return McpToolResult.text('never');
+    }
+}
+
+/** A resolver whose `offers` fails: a call can't be routed, so it answers a tool error. */
+@injectable()
+export class ThrowingOffers implements McpToolResolver {
+    async list(): Promise<McpDynamicToolDescription[]> {
+        return [];
+    }
+
+    offers(): boolean {
+        throw new Error('offers exploded: key=secret');
+    }
+}
+
+@Controller({ singleton: true })
+export class ThrowingOffersController {
+    public static calls = 0;
+
+    @Route(McpDynamicTools, { resolver: ThrowingOffers })
+    async call(): Promise<McpToolResult> {
+        ThrowingOffersController.calls++;
+        return McpToolResult.text('never');
+    }
+}
+
+/** A resolver that needs a registration nobody made: `run()` must fail. */
+@injectable()
+export class UnbuildableTools implements McpToolResolver {
+    constructor(@inject('NotRegistered') private readonly missing: unknown) {}
+
+    async list(): Promise<McpDynamicToolDescription[]> {
+        return [];
+    }
+
+    offers(): boolean {
+        return !!this.missing;
+    }
+}
+
+@Controller({ singleton: true })
+export class UnbuildableToolsController {
+    @Route(McpDynamicTools, { resolver: UnbuildableTools })
     async call(): Promise<McpToolResult> {
         return McpToolResult.text('never');
     }

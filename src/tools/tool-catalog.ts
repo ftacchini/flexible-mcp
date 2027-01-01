@@ -187,9 +187,22 @@ export class McpToolCatalog {
             const prototype = controller.prototype;
             for (const method of Object.getOwnPropertyNames(prototype)) {
                 const routes: RouteDefinition<FlexibleFilter>[] | undefined = Reflect.getMetadata(ROUTE_KEY, prototype, method);
-                const toolRoute = routes?.find((route) => isFilterOf(route.filter, McpTool));
-                const dynamicRoute = routes?.find((route) => isFilterOf(route.filter, McpDynamicTools));
-                if (!routes || (!toolRoute && !dynamicRoute)) continue;
+                if (!routes || routes.length === 0) continue;
+                const toolRoute = routes.find((route) => isFilterOf(route.filter, McpTool));
+                const dynamicRoutes = routes.filter((route) => isFilterOf(route.filter, McpDynamicTools));
+                const dynamicRoute = dynamicRoutes[0];
+                if (!toolRoute && !dynamicRoute) {
+                    // Without McpTool or McpDynamicTools, its filters would match every tool call
+                    // and it would run next to the tool the call is for.
+                    throw new McpToolDeclarationError(
+                        `${controller.name}.${method}: a route of a tools controller needs McpTool or McpDynamicTools`
+                    );
+                }
+                if (dynamicRoutes.length > 1) {
+                    throw new McpToolDeclarationError(
+                        `${controller.name}.${method}: one McpDynamicTools route per method (give each resolver its own method)`
+                    );
+                }
                 if (toolRoute && dynamicRoute) {
                     throw new McpToolDeclarationError(
                         `${controller.name}.${method}: a route is either a tool (McpTool) or dynamic tools (McpDynamicTools), not both`

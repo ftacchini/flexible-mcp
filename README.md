@@ -144,7 +144,7 @@ Declaration mistakes fail at `build()`, not at the first call: no description, a
 - `McpArguments`: all arguments as sent.
 - `McpToolName`: the tool's name.
 - `McpCaller`: the `caller` the outer layer passed to `handle`.
-- `McpCancellation`: the call's `AbortSignal`, aborted when the client goes away (the HTTP connection closes) before the tool answers; pass it to outgoing requests. A call without one gets a signal that never aborts.
+- `McpCancellation`: the call's `AbortSignal`, aborted when the HTTP connection of the call closes before the tool answers (the client went away, or closed its transport); pass it to outgoing requests. A call without one gets a signal that never aborts. A client that cancels with `notifications/cancelled` (for example the SDK Client's `signal` or request timeout) sends it on a separate request, which a stateless server can't relate to the call: that doesn't abort it.
 - `McpToolResult.text(text)`, `McpToolResult.json(value)` (a plain object is also sent as `structuredContent`), `McpToolResult.error(message)` (`isError: true`, a tool failure the model can read).
 - `McpToolResult.of({ content, isError?, structuredContent?, _meta? })`: a result another MCP server answered, passed through unchanged (images, resource links and any other content blocks). Only the outer shape is checked; anything else throws `McpInvalidToolResultError`.
 
@@ -175,14 +175,15 @@ export class ConnectedToolsController {
   }
 }
 ```
-- **Listing:** `tools/list` answers the declared tools, then each resolver's `list(context)` in declaration order, when the route's caller filters allow the caller. Entries are listed as given (their `inputSchema` is never rewritten or compiled). An entry whose name is declared or already listed, isn't a valid tool name, or whose `inputSchema` isn't an object schema is dropped and logged. A resolver whose `list` throws is left out and logged; the rest are listed.
+- **Listing:** `tools/list` answers the declared tools, then each resolver's `list(context, signal)` in declaration order, when the route's caller filters allow the caller. Entries keep their own input schema keywords (it is never compiled). Each entry is checked with the MCP SDK's tool schema, so one bad entry (a broken `outputSchema` or `annotations`) can't make the whole listing unreadable: an entry that fails, whose name is declared (even for a tool this caller can't see) or already listed, or isn't a valid tool name, is dropped and logged. `execution` is removed from entries (this server runs no tasks). A resolver whose `list` throws is left out and logged; the rest are listed.
 - **Calling:** a declared name runs its `@McpTool` method and never asks a resolver. For any other name, flexible-mcp asks every resolver the caller may use whether it `offers` the name, before anything runs: none → `Unknown tool`; exactly one → that route, and only that route, runs; more than one → a tool error (`offered more than once`) and nothing runs, since a tool call must never run twice. Any number of dynamic routes is allowed; a resolver class is named by one route.
 - **Arguments** of dynamic tools are only checked to be an object: the server behind the tool validates them (third-party schemas may use other JSON Schema dialects, and two validators can disagree).
 - Dynamic calls go through Flexible's pipeline like declared tools: route filters, middleware, extractors, and the same generic error for a method that throws.
-- A dynamic route has no `McpArgument` parameters (read them with `McpArguments`) and isn't also an `McpTool`; both fail at `build()`, as does a route without a resolver.
+- A dynamic route has no `McpArgument` parameters (read them with `McpArguments`), isn't also an `McpTool`, and a method has one; these fail at `build()`, as does a route without a resolver. Every method with routes in a tools controller needs `McpTool` or `McpDynamicTools` (caller filters alone would match every call).
+- A resolver is resolved once, at `run()` (which fails when it can't be built), so what it knows about a request comes through `context`, never its own fields.
 
 ## Request handling
-`handle(event, context)` answers stateless Streamable HTTP with JSON (GET and DELETE answer 405). When the outer layer left the body unparsed, the module reads it with a size cap (`withMaxBodyBytes`, 1 MiB by default): a larger body answers 413, a body that isn't JSON answers 400 with -32700. A body the outer layer parsed is used as is. A JSON-RPC batch (an array body) answers 400 with -32600 before any tool runs: MCP removed batching in 2025-06-18, and one request must not run many tool calls. Each call's tool event carries the JSON-RPC request id (`event.requestId`) and the cancellation signal.
+`handle(event, context)` answers stateless Streamable HTTP with JSON (GET and DELETE answer 405). When the outer layer left the body unparsed, the module reads it with a size cap (`withMaxBodyBytes`, 1 MiB by default): a larger body answers 413, a body that isn't JSON answers 400 with -32700. A body the outer layer parsed is used as is. A declared `Content-Length` over the cap is refused before reading, and a 413 closes the connection. A `Buffer` or string body counts as unparsed (capped and parsed here). A request whose `Accept` or `Content-Type` the SDK refuses still gets the SDK's 406 or 415 first. A JSON-RPC batch (an array body) answers 400 with -32600 before any tool runs: MCP removed batching in 2025-06-18, and one request must not run many tool calls. Each call's tool event (read it with `FullEvent`) carries the JSON-RPC request id as text (`event.requestId`) and the cancellation signal. The id is chosen by the client (SDK clients count from 0 per connection), so it repeats across clients and reconnects: never use it alone as an idempotency key.
 
 ## Who sees and calls a tool: caller filters
 
@@ -208,11 +209,12 @@ Scope names are your app's: publish them with `withProtectedResource({ scopesSup
 
 ## Changes in 0.2.0
 - Dynamic tools (`McpDynamicTools`, `McpToolResolver`), `McpToolResult.of`, `McpCancellation`, `withMaxBodyBytes`, batches refused.
-- Breaking: `McpToolEvent`'s constructor takes an options object (`{ requestId, cancellationToken, dynamicTools }`) after the context, instead of two positional arguments; `McpToolResult.content` is a list of `McpContentBlock` (any block type), no longer only text blocks; `McpModule.listTools` answers `McpToolDescription | McpDynamicToolDescription` entries.
+- Behavior: bodies are capped at 1 MiB by default (the SDK alone allowed 4 MiB; `withMaxBodyBytes` to change it); every JSON-RPC batch is refused (the SDK alone accepted up to 100 messages); a body that isn't valid JSON answers 400 with -32700 from the module.
+- Breaking: every method with routes in a tools controller needs `McpTool` or `McpDynamicTools` (`build()` fails otherwise). `McpToolEvent`'s constructor takes an options object (`{ requestId, cancellationToken, dynamicTools }`) after the context, instead of two positional arguments; `McpToolResult.content` is a list of `McpContentBlock` (any block type), no longer only text blocks; `McpModule.listTools` answers `McpToolDescription | McpDynamicToolDescription` entries.
 
 ## Not covered (yet)
 
-Resources, prompts, sampling, completions, sessions and server-sent events, paging of `tools/list`, and the client side.
+Resources, prompts, sampling, completions, sessions and server-sent events, `notifications/cancelled` (stateless: see `McpCancellation`), tasks, paging of `tools/list`, and the client side.
 
 ## License
 

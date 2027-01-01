@@ -1,7 +1,7 @@
 import { inject } from 'tsyringe';
 import { FlexibleApp, FlexibleContainer, FlexibleEvent, FullEvent } from 'flexible-core';
 import { Controller, DecoratorsFrameworkModule, ExplicitControllerLoader, Param, Route } from 'flexible-decorators';
-import { FromHeaders, HttpModule, HttpPost } from 'flexible-http';
+import { FromBody, FromHeaders, HttpBodyType, HttpModule, HttpPost } from 'flexible-http';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { McpModule, McpRequestContext } from '../../src';
@@ -36,6 +36,17 @@ class DynamicOuterController {
 
     @Route(HttpPost, { path: '/mcp' })
     async post(@Param(FullEvent) event: FlexibleEvent, @Param(FromHeaders, { name: 'authorization' }) auth: string) {
+        const context = authenticate(auth);
+        return context ? this.mcp.handle(event, context) : this.mcp.unauthorized();
+    }
+
+    /** An outer layer that parsed the body as text: the module caps and parses it itself. */
+    @Route(HttpPost, { path: '/mcp-text' })
+    async postText(
+        @Param(FullEvent) event: FlexibleEvent,
+        @Param(FromHeaders, { name: 'authorization' }) auth: string,
+        @Param(FromBody, { allBody: true, bodyType: HttpBodyType.Text, bodyOptions: { type: 'application/json', limit: '4mb' } }) _text: string
+    ) {
         const context = authenticate(auth);
         return context ? this.mcp.handle(event, context) : this.mcp.unauthorized();
     }
@@ -113,8 +124,11 @@ describe('flexible-mcp dynamic tools with the SDK client', () => {
             'remote__echo',
             'remote__image',
             'remote__slow',
+            'remote__tasky',
             'partner__ping',
         ]);
+        // Tasks aren't supported here: `execution` is removed from the entry.
+        expect((tools.find((t) => t.name === 'remote__tasky') as any).execution).toBeUndefined();
         const echo: any = tools.find((t) => t.name === 'remote__echo');
         // Listed as the resolver gave it: a third-party schema is never rewritten or compiled.
         expect(echo.inputSchema).toEqual({
@@ -124,6 +138,17 @@ describe('flexible-mcp dynamic tools with the SDK client', () => {
             'x-vendor-hint': true,
         });
         expect(echo.annotations).toEqual({ readOnlyHint: true });
+    });
+
+    it('a dynamic tool named like a declared tool the caller can\'t see is not listed (it could never be called)', async () => {
+        const reader = await client('Bearer ada:read');
+        const names = (await reader.listTools()).tools.map((t) => t.name);
+        expect(names).not.toContain('rename_project');
+        const writer = await client('Bearer bob:read,write');
+        const writerTools = (await writer.listTools()).tools;
+        // The write caller sees the declared one, once.
+        expect(writerTools.filter((t) => t.name === 'rename_project').length).toBe(1);
+        expect(writerTools.find((t) => t.name === 'rename_project')!.description).toBe('Renames a project.');
     });
 
     it('a dynamic route\'s caller filters hide its tools and refuse its calls like unknown tools', async () => {
@@ -251,6 +276,37 @@ describe('flexible-mcp dynamic tools with the SDK client', () => {
         expect(response.status).toBe(413);
         expect(((await response.json()) as any).error.code).toBe(-32600);
         expect(ConnectedToolsController.calls).toEqual([]);
+    });
+
+    it('a string body from the outer layer is parsed and capped by the module', async () => {
+        const call = (text: string) =>
+            fetch(`${BASE}/mcp-text`, {
+                method: 'POST',
+                headers: rpcHeaders,
+                body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'remote__echo', arguments: { text } } }),
+            });
+        const small = await call('hello');
+        expect(small.status).toBe(200);
+        expect(((await small.json()) as any).result.structuredContent.args.text).toBe('hello');
+        const big = await call('x'.repeat(MAX_BODY));
+        expect(big.status).toBe(413);
+        expect(big.headers.get('connection')).toBe('close');
+        expect(ConnectedToolsController.calls).toEqual(['remote__echo']);
+    });
+
+    it('refuses a declared Content-Length over the cap before reading the body', async () => {
+        const body = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: { pad: 'x'.repeat(MAX_BODY) } });
+        const response = await fetch(`${BASE}/mcp`, { method: 'POST', headers: { ...rpcHeaders, 'content-length': String(Buffer.byteLength(body)) }, body });
+        expect(response.status).toBe(413);
+        expect(response.headers.get('connection')).toBe('close');
+    });
+
+    it('keeps the SDK\'s own 415 and 406 answers ahead of the body checks', async () => {
+        const batch = JSON.stringify([{ jsonrpc: '2.0', id: 1, method: 'tools/list' }]);
+        const wrongType = await fetch(`${BASE}/mcp`, { method: 'POST', headers: { ...rpcHeaders, 'content-type': 'text/plain' }, body: batch });
+        expect(wrongType.status).toBe(415);
+        const wrongAccept = await fetch(`${BASE}/mcp`, { method: 'POST', headers: { ...rpcHeaders, accept: 'text/html' }, body: batch });
+        expect(wrongAccept.status).toBe(406);
     });
 
     it('answers a body just under the cap', async () => {

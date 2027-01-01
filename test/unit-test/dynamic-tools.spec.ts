@@ -14,7 +14,17 @@ import {
     McpToolResult,
 } from '../../src';
 import { McpToolCatalog } from '../../src/tools/tool-catalog';
-import { ConnectedTools, ConnectedToolsController, PartnerTools, PartnerToolsController, ProjectTools } from '../fixtures/sample-tools';
+import { PassThrough } from 'stream';
+import { McpHttpResponse } from '../../src/responses/mcp-http-response';
+import {
+    ConnectedTools,
+    ConnectedToolsController,
+    PartnerTools,
+    PartnerToolsController,
+    ProjectTools,
+    ThrowingOffersController,
+    UnbuildableToolsController,
+} from '../fixtures/sample-tools';
 
 function catalogOf(build: () => Function): () => McpToolCatalog {
     return () => McpToolCatalog.fromControllers([build() as any]);
@@ -216,5 +226,154 @@ describe('McpModule.withMaxBodyBytes', () => {
         expect(McpModule.builder().withServerInfo({ name: 's', version: '1' }).withControllers([ProjectTools]).build().maxBodyBytes).toBe(
             1024 * 1024
         );
+    });
+});
+
+describe('Dynamic tools (module)', () => {
+    it('a resolver whose offers throws answers a generic tool error: nothing runs, nothing leaks', async () => {
+        const mcp = McpModule.builder()
+            .withServerInfo({ name: 's', version: '1' })
+            .withControllers([ThrowingOffersController])
+            .build();
+        await mcp.run();
+        try {
+            const result = await mcp.callTool('anything', {}, {});
+            expect(result.isError).toBe(true);
+            expect(result.content).toEqual([{ type: 'text', text: 'The tool anything failed' }]);
+            expect(JSON.stringify(result)).not.toContain('secret');
+            expect(ThrowingOffersController.calls).toBe(0);
+        } finally {
+            await mcp.stop();
+        }
+    });
+
+    it('run() fails when a resolver can\'t be built, naming the route and the resolver', async () => {
+        const mcp = McpModule.builder()
+            .withServerInfo({ name: 's', version: '1' })
+            .withControllers([UnbuildableToolsController])
+            .build();
+        await expectAsync(mcp.run()).toBeRejectedWithError(/UnbuildableToolsController\.call: its resolver UnbuildableTools could not be resolved/);
+    });
+
+    it('a name that is not a valid tool name never reaches a resolver', async () => {
+        const mcp = McpModule.builder()
+            .withServerInfo({ name: 's', version: '1' })
+            .withControllers([ConnectedToolsController])
+            .build();
+        await mcp.run();
+        try {
+            const before = ConnectedTools.offerCalls;
+            await expectAsync(mcp.callTool('bad name!', {}, { grantedScopes: ['read'] })).toBeRejectedWithError(/Unknown tool/);
+            expect(ConnectedTools.offerCalls).toBe(before);
+        } finally {
+            await mcp.stop();
+        }
+    });
+});
+
+describe('Dynamic tools (more declaration errors)', () => {
+    it('a route with only caller filters is refused (it would run next to every tool)', () => {
+        expect(
+            catalogOf(() => {
+                @Controller()
+                class ScopeOnly {
+                    @Route(McpScope, { scope: 'read' })
+                    async everything(): Promise<McpToolResult> {
+                        return McpToolResult.text('x');
+                    }
+                }
+                return ScopeOnly;
+            })
+        ).toThrowError(McpToolDeclarationError, /needs McpTool or McpDynamicTools/);
+    });
+
+    it('one McpDynamicTools route per method', () => {
+        expect(
+            catalogOf(() => {
+                @Controller()
+                class TwoResolvers {
+                    @Route(McpDynamicTools, { resolver: ConnectedTools })
+                    @Route(McpDynamicTools, { resolver: PartnerTools })
+                    async call(): Promise<McpToolResult> {
+                        return McpToolResult.text('x');
+                    }
+                }
+                return TwoResolvers;
+            })
+        ).toThrowError(McpToolDeclarationError, /one McpDynamicTools route per method/);
+    });
+});
+
+describe('McpHttpResponse body refusals', () => {
+    function fakeResponse() {
+        const sent: { status?: number; body?: any; headers: Record<string, string> } = { headers: {} };
+        const response: any = {
+            status(code: number) {
+                sent.status = code;
+                return response;
+            },
+            json(body: unknown) {
+                sent.body = body;
+                return response;
+            },
+            setHeader(name: string, value: string) {
+                sent.headers[name.toLowerCase()] = value;
+            },
+            on() {
+                return response;
+            },
+        };
+        return { response, sent };
+    }
+    const headers = { accept: 'application/json, text/event-stream', 'content-type': 'application/json' };
+    const module = McpModule.builder().withServerInfo({ name: 's', version: '1' }).withControllers([ProjectTools]).withMaxBodyBytes(32).build();
+
+    async function answer(request: any, body?: unknown) {
+        const { response, sent } = fakeResponse();
+        await new McpHttpResponse(module, request, body, {}).writeToHttpResponse(response, () => undefined);
+        return sent;
+    }
+
+    it('a Buffer body over the cap answers 413 and closes the connection', async () => {
+        const sent = await answer({ headers }, Buffer.from(JSON.stringify({ pad: 'x'.repeat(64) })));
+        expect(sent.status).toBe(413);
+        expect(sent.headers.connection).toBe('close');
+        expect(sent.body.error.code).toBe(-32600);
+    });
+
+    it('a string body that is not JSON answers 400 with -32700', async () => {
+        const sent = await answer({ headers }, '{"jsonrpc":');
+        expect(sent.status).toBe(400);
+        expect(sent.body.error.code).toBe(-32700);
+    });
+
+    it('a stream that errors answers 400 (not 413)', async () => {
+        const stream = new PassThrough();
+        (stream as any).headers = headers;
+        const pending = answer(stream);
+        stream.destroy(new Error('socket reset'));
+        const sent = await pending;
+        expect(sent.status).toBe(400);
+        expect(sent.body.error.message).toBe('Request body could not be read');
+    });
+
+    it('a stream another layer already consumed answers 400 instead of waiting forever', async () => {
+        const stream = new PassThrough();
+        (stream as any).headers = headers;
+        stream.resume();
+        stream.end();
+        await new Promise((resolve) => stream.on('end', resolve));
+        const sent = await answer(stream);
+        expect(sent.status).toBe(400);
+    });
+
+    it('a declared Content-Length over the cap answers 413 without reading', async () => {
+        const stream = new PassThrough();
+        (stream as any).headers = { ...headers, 'content-length': '1000' };
+        let read = false;
+        stream.on('data', () => (read = true));
+        const sent = await answer(stream);
+        expect(sent.status).toBe(413);
+        expect(read).toBe(false);
     });
 });

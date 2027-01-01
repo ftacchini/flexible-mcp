@@ -30,8 +30,12 @@ export class McpHttpResponse {
     ) {}
 
     public async writeToHttpResponse(response: Response, next: NextFunction): Promise<void> {
-        const body = await this.readBody();
+        const body = this.sdkChecksFirst() ? { ok: true as const, value: this.body } : await this.readBody();
         if (!body.ok) {
+            if (body.status === 413) {
+                // The rest of the body is left unread: don't keep the connection for another request.
+                response.setHeader('Connection', 'close');
+            }
             writeJsonRpcError(response, body.status, body.code, body.message);
             next();
             return;
@@ -46,9 +50,9 @@ export class McpHttpResponse {
             { name, version, ...(title ? { title } : {}) },
             { capabilities: { tools: { listChanged: false } }, ...(instructions ? { instructions } : {}) }
         );
-        server.setRequestHandler(ListToolsRequestSchema, async () => {
+        server.setRequestHandler(ListToolsRequestSchema, async (_request, extra) => {
             try {
-                return { tools: (await this.module.listTools(this.context)) as any[] };
+                return { tools: (await this.module.listTools(this.context, extra.signal)) as any[] };
             } catch (error) {
                 this.module.reportError('MCP tools/list failed', error);
                 throw new McpError(ErrorCode.InternalError, 'Internal error');
@@ -82,11 +86,28 @@ export class McpHttpResponse {
         next();
     }
 
-    /** The parsed body: what the outer layer parsed, else the request stream read with the cap. */
+    /**
+     * Whether the SDK should answer the request as it is: a request whose Accept or Content-Type
+     * the SDK refuses (406, 415) gets that answer before the body is read or checked.
+     */
+    private sdkChecksFirst(): boolean {
+        const accept = String(this.request.headers?.accept ?? '');
+        const contentType = String(this.request.headers?.['content-type'] ?? '');
+        return !(accept.includes('application/json') && accept.includes('text/event-stream') && contentType.includes('application/json'));
+    }
+
+    /**
+     * The parsed body: what the outer layer parsed, else the request stream read with the cap. A
+     * `Buffer` or string body counts as unparsed (capped and parsed here).
+     */
     private async readBody(): Promise<Body> {
         const given = this.body;
         if (given !== undefined && !Buffer.isBuffer(given) && typeof given !== 'string') {
             return { ok: true, value: given };
+        }
+        const declared = Number(this.request.headers?.['content-length']);
+        if (given === undefined && Number.isFinite(declared) && declared > this.module.maxBodyBytes) {
+            return { ok: false, status: 413, code: ErrorCode.InvalidRequest, message: 'Request body too large' };
         }
         let text: string | null | undefined;
         if (typeof given === 'string' || Buffer.isBuffer(given)) {
@@ -111,6 +132,8 @@ export class McpHttpResponse {
 
 /** The request body as text; null when it is larger than `max` bytes, undefined when it can't be read. */
 function readStream(request: Request, max: number): Promise<string | null | undefined> {
+    // A stream another layer already consumed (without setting the body) would never end.
+    if ((request as any).readableEnded || (request as any).destroyed) return Promise.resolve(undefined);
     return new Promise((resolve) => {
         const chunks: Buffer[] = [];
         let size = 0;

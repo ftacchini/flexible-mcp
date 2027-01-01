@@ -20,6 +20,7 @@ import { McpUnauthorizedResponse } from './responses/mcp-unauthorized-response';
 import { McpMethodNotAllowedResponse } from './responses/mcp-method-not-allowed-response';
 import { ProtectedResourceMetadata, ProtectedResource, protectedResourceMetadata } from './protected-resource';
 import { McpCallRefused } from './mcp-call-refused';
+import { ToolSchema } from '@modelcontextprotocol/sdk/types.js';
 
 /** Who the server says it is in `initialize`. */
 export interface McpServerInfo {
@@ -65,9 +66,21 @@ export class McpModule {
         public readonly maxBodyBytes: number = DEFAULT_MAX_BODY_BYTES
     ) {}
 
-    /** Starts the tools app. Call it once at startup, like any other layer of a composed app. */
+    /**
+     * Starts the tools app. Call it once at startup, like any other layer of a composed app.
+     * Every dynamic tools resolver is resolved here, so one that can't be built fails at startup
+     * rather than on the first call.
+     */
     public async run(): Promise<void> {
         await this.toolsApp.run();
+        for (const route of this.catalog.dynamic) {
+            try {
+                route.resolver(this.toolsContainer);
+            } catch (error) {
+                await this.toolsApp.stop();
+                throw new Error(`${route.where}: its resolver ${route.resolverName} could not be resolved: ${describe(error)}`);
+            }
+        }
     }
 
     public async stop(): Promise<void> {
@@ -117,17 +130,23 @@ export class McpModule {
      * The tools this caller sees (`tools/list`): the declared tools, then each dynamic tools
      * route's resolver list in declaration order. A dynamic entry whose name is declared or
      * already listed, isn't a valid tool name, or has no object input schema is dropped (logged).
-     * A resolver that fails is left out (logged); the rest are listed.
+     * A resolver that fails is left out (logged); the rest are listed. Entries are checked with the
+     * MCP SDK's own tool schema, so one bad entry can't make the whole listing unreadable.
      */
-    public async listTools(context: McpRequestContext): Promise<(McpToolDescription | McpDynamicToolDescription)[]> {
+    public async listTools(
+        context: McpRequestContext,
+        signal?: AbortSignal
+    ): Promise<(McpToolDescription | McpDynamicToolDescription)[]> {
         const listed: (McpToolDescription | McpDynamicToolDescription)[] = await this.catalog.visibleTo(context, this.toolsContainer);
         if (this.catalog.dynamic.length === 0) return listed;
-        const names = new Set(listed.map((tool) => tool.name));
+        // Every declared name, seen or hidden: a dynamic tool named like a hidden declared tool
+        // could be listed but never called (the declared tool takes the call).
+        const names = new Set(this.catalog.all().map((tool) => tool.name));
         const lists = await Promise.all(
             this.catalog.dynamic.map(async (route) => {
                 try {
                     if (!(await route.visibleTo(context, this.toolsContainer))) return [];
-                    return (await route.resolver(this.toolsContainer).list(context)) ?? [];
+                    return (await route.resolver(this.toolsContainer).list(context, signal ?? NEVER_ABORTED)) ?? [];
                 } catch (error) {
                     this.reportError('MCP dynamic tools could not be listed', error, { route: route.where });
                     return [];
@@ -137,17 +156,17 @@ export class McpModule {
         lists.forEach((entries, index) => {
             const route = this.catalog.dynamic[index];
             for (const entry of Array.isArray(entries) ? entries : []) {
-                const problem = dynamicEntryProblem(entry, names);
-                if (problem) {
+                const checked = checkedDynamicEntry(entry, names);
+                if (typeof checked === 'string') {
                     this.reportWarning('MCP dynamic tool dropped from tools/list', {
                         route: route.where,
-                        tool: typeof entry?.name === 'string' ? entry.name.slice(0, 128) : undefined,
-                        problem,
+                        tool: typeof (entry as any)?.name === 'string' ? (entry as any).name.slice(0, 128) : undefined,
+                        problem: checked,
                     });
                     continue;
                 }
-                names.add(entry.name);
-                listed.push({ ...entry });
+                names.add(checked.name);
+                listed.push(checked);
             }
         });
         return listed;
@@ -296,17 +315,24 @@ export class McpModule {
 export const DEFAULT_MAX_BODY_BYTES = 1024 * 1024;
 const VALID_TOOL_NAME = /^[A-Za-z0-9_.-]{1,128}$/;
 
-/** Why a resolver's entry can't be listed, or undefined when it can. */
-function dynamicEntryProblem(entry: any, names: ReadonlySet<string>): string | undefined {
+const NEVER_ABORTED = new AbortController().signal;
+
+/**
+ * A resolver's entry as it will be listed (checked with the SDK's `ToolSchema`, which keeps the
+ * input schema's own keywords), or why it can't be. `execution` is removed: this server runs no
+ * tasks, so a tool can't require them.
+ */
+function checkedDynamicEntry(entry: unknown, names: ReadonlySet<string>): McpDynamicToolDescription | string {
     if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) return 'not an object';
-    if (typeof entry.name !== 'string' || !VALID_TOOL_NAME.test(entry.name)) return 'invalid name';
-    if (names.has(entry.name)) return 'name already listed';
-    const schema = entry.inputSchema;
-    if (schema === null || typeof schema !== 'object' || Array.isArray(schema) || schema.type !== 'object') {
-        return 'input schema is not an object schema';
+    const { execution: _tasks, ...rest } = entry as Record<string, unknown>;
+    if (typeof rest.name !== 'string' || !VALID_TOOL_NAME.test(rest.name)) return 'invalid name';
+    if (names.has(rest.name)) return 'name already declared or listed';
+    const parsed = ToolSchema.safeParse(rest);
+    if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        return `not a valid MCP tool (${issue?.path?.join('.') || 'entry'}: ${issue?.message ?? 'invalid'})`;
     }
-    if (entry.description !== undefined && typeof entry.description !== 'string') return 'description is not a string';
-    return undefined;
+    return parsed.data as unknown as McpDynamicToolDescription;
 }
 
 function isHttpUrl(value: string): boolean {
