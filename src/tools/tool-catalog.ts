@@ -4,6 +4,8 @@ import { CONTROLLER_KEY, ControllerDefinition, EXTRACTOR_KEY, ROUTE_KEY, RouteDe
 import Ajv2020, { ValidateFunction } from 'ajv/dist/2020';
 import addFormats from 'ajv-formats';
 import { McpTool } from '../filters/mcp-tool';
+import { McpDynamicTools, dynamicToolsKey } from '../filters/mcp-dynamic-tools';
+import { McpToolResolver } from './mcp-tool-resolver';
 import { McpCallerFilter } from '../filters/mcp-caller-filter';
 import { McpScope } from '../filters/mcp-scope';
 import { McpArgument } from '../extractors/mcp-argument';
@@ -90,18 +92,67 @@ export class McpToolDefinition {
 
     /** Whether every caller filter of the tool allows this caller (same rule as on calls). */
     public async visibleTo(context: McpRequestContext, container: FlexibleContainer): Promise<boolean> {
-        let filters = this.callerFilters.get(container);
-        if (!filters) {
-            filters = this.callerFilterRecipes.map((recipe) =>
-                Object.assign(container.resolve<McpCallerFilter>(recipe.type as any), recipe.configuration)
-            );
-            this.callerFilters.set(container, filters);
-        }
-        for (const filter of filters) {
-            if (!(await filter.allows(context))) return false;
-        }
-        return true;
+        return allowsCaller(this.callerFilterRecipes, this.callerFilters, context, container);
     }
+}
+
+/**
+ * One `@Route(McpDynamicTools, { resolver })` route: its resolver and the caller filters that
+ * decide whether a caller sees and may call its tools.
+ */
+export class McpDynamicToolsDefinition {
+    private readonly callerFilters = new WeakMap<FlexibleContainer, McpCallerFilter[]>();
+    private readonly resolvers = new WeakMap<FlexibleContainer, McpToolResolver>();
+
+    constructor(
+        /** Where it is declared (`Controller.method`), for logs. */
+        public readonly where: string,
+        private readonly resolverType: Type<McpToolResolver>,
+        private readonly callerFilterRecipes: readonly CallerFilterRecipe[]
+    ) {}
+
+    /** The routing key events for this route carry. */
+    public get key(): string {
+        return dynamicToolsKey(this.resolverType);
+    }
+
+    public get resolverName(): string {
+        return this.resolverType.name;
+    }
+
+    public async visibleTo(context: McpRequestContext, container: FlexibleContainer): Promise<boolean> {
+        return allowsCaller(this.callerFilterRecipes, this.callerFilters, context, container);
+    }
+
+    /** The resolver, resolved once per container. */
+    public resolver(container: FlexibleContainer): McpToolResolver {
+        let resolver = this.resolvers.get(container);
+        if (!resolver) {
+            resolver = container.resolve<McpToolResolver>(this.resolverType as any);
+            this.resolvers.set(container, resolver);
+        }
+        return resolver;
+    }
+}
+
+/** Caller filters crafted once per container, then asked in order. */
+async function allowsCaller(
+    recipes: readonly CallerFilterRecipe[],
+    cache: WeakMap<FlexibleContainer, McpCallerFilter[]>,
+    context: McpRequestContext,
+    container: FlexibleContainer
+): Promise<boolean> {
+    let filters = cache.get(container);
+    if (!filters) {
+        filters = recipes.map((recipe) =>
+            Object.assign(container.resolve<McpCallerFilter>(recipe.type as any), recipe.configuration)
+        );
+        cache.set(container, filters);
+    }
+    for (const filter of filters) {
+        if (!(await filter.allows(context))) return false;
+    }
+    return true;
 }
 
 /**
@@ -112,7 +163,11 @@ export class McpToolDefinition {
 export class McpToolCatalog {
     private readonly byName: ReadonlyMap<string, McpToolDefinition>;
 
-    private constructor(private readonly tools: readonly McpToolDefinition[]) {
+    private constructor(
+        private readonly tools: readonly McpToolDefinition[],
+        /** The dynamic tools routes, in declaration order. */
+        public readonly dynamic: readonly McpDynamicToolsDefinition[]
+    ) {
         this.byName = new Map(tools.map((tool) => [tool.name, tool]));
     }
 
@@ -120,6 +175,8 @@ export class McpToolCatalog {
         const ajv = new Ajv2020({ allErrors: false, strict: true, logger: false });
         addFormats(ajv);
         const tools: McpToolDefinition[] = [];
+        const dynamic: McpDynamicToolsDefinition[] = [];
+        const resolvers = new Set<Function>();
         const seen = new Set<string>();
         for (const controller of controllers) {
             // Same rule as flexible-decorators: only @Controller classes have routes.
@@ -130,8 +187,40 @@ export class McpToolCatalog {
             const prototype = controller.prototype;
             for (const method of Object.getOwnPropertyNames(prototype)) {
                 const routes: RouteDefinition<FlexibleFilter>[] | undefined = Reflect.getMetadata(ROUTE_KEY, prototype, method);
-                const toolRoute = routes?.find((route) => isFilterOf(route.filter, McpTool));
-                if (!routes || !toolRoute) continue;
+                if (!routes || routes.length === 0) continue;
+                const toolRoute = routes.find((route) => isFilterOf(route.filter, McpTool));
+                const dynamicRoutes = routes.filter((route) => isFilterOf(route.filter, McpDynamicTools));
+                const dynamicRoute = dynamicRoutes[0];
+                if (!toolRoute && !dynamicRoute) {
+                    // Without McpTool or McpDynamicTools, its filters would match every tool call
+                    // and it would run next to the tool the call is for.
+                    throw new McpToolDeclarationError(
+                        `${controller.name}.${method}: a route of a tools controller needs McpTool or McpDynamicTools`
+                    );
+                }
+                if (dynamicRoutes.length > 1) {
+                    throw new McpToolDeclarationError(
+                        `${controller.name}.${method}: one McpDynamicTools route per method (give each resolver its own method)`
+                    );
+                }
+                if (toolRoute && dynamicRoute) {
+                    throw new McpToolDeclarationError(
+                        `${controller.name}.${method}: a route is either a tool (McpTool) or dynamic tools (McpDynamicTools), not both`
+                    );
+                }
+                if (dynamicRoute) {
+                    const definition = readDynamicTools(controller, prototype, method, routes, dynamicRoute, controllerFilters);
+                    const resolver = (dynamicRoute.configuration as any).resolver as Function;
+                    if (resolvers.has(resolver)) {
+                        throw new McpToolDeclarationError(
+                            `${definition.where}: the resolver ${resolver.name} is named by more than one McpDynamicTools route`
+                        );
+                    }
+                    resolvers.add(resolver);
+                    dynamic.push(definition);
+                    continue;
+                }
+                if (!toolRoute) continue;
                 const tool = readTool(ajv, controller, prototype, method, routes, toolRoute, controllerFilters);
                 if (seen.has(tool.name)) {
                     throw new McpToolDeclarationError(`Tool "${tool.name}" is declared twice`);
@@ -140,7 +229,7 @@ export class McpToolCatalog {
                 tools.push(tool);
             }
         }
-        return new McpToolCatalog(tools);
+        return new McpToolCatalog(tools, dynamic);
     }
 
     public get(name: string): McpToolDefinition | undefined {
@@ -192,6 +281,58 @@ function isFilterOf(filter: Type<FlexibleFilter> | undefined, base: Function): b
     return typeof filter === 'function' && (filter === base || filter.prototype instanceof base);
 }
 
+/** A dynamic tools route: a resolver class, only caller filters that don't need arguments. */
+function readDynamicTools(
+    controller: Type<object>,
+    prototype: object,
+    method: string,
+    routes: RouteDefinition<FlexibleFilter>[],
+    dynamicRoute: RouteDefinition<FlexibleFilter>,
+    controllerFilters: readonly CallerFilterRecipe[]
+): McpDynamicToolsDefinition {
+    const where = `${controller.name}.${method} (dynamic tools)`;
+    const resolver = (dynamicRoute.configuration as Partial<McpDynamicTools> | undefined)?.resolver;
+    if (typeof resolver !== 'function') {
+        throw new McpToolDeclarationError(`${where}: McpDynamicTools needs a resolver class (an McpToolResolver)`);
+    }
+    const extractors: ExtractorDefinition<any>[] = Reflect.getMetadata(EXTRACTOR_KEY, prototype, method) ?? [];
+    if (extractors.some((extractor) => isFilterOf(extractor.extractor, McpArgument))) {
+        throw new McpToolDeclarationError(
+            `${where}: dynamic tools have no declared arguments; read them with @Param(McpArguments)`
+        );
+    }
+    const recipes = routeCallerFilters(where, routes, dynamicRoute, controllerFilters);
+    return new McpDynamicToolsDefinition(`${controller.name}.${method}`, resolver as Type<McpToolResolver>, recipes);
+}
+
+/** The caller filters of a route (the controller's first), with McpScope options checked. */
+function routeCallerFilters(
+    where: string,
+    routes: RouteDefinition<FlexibleFilter>[],
+    mainRoute: RouteDefinition<FlexibleFilter>,
+    controllerFilters: readonly CallerFilterRecipe[]
+): CallerFilterRecipe[] {
+    const recipes: CallerFilterRecipe[] = [
+        ...controllerFilters,
+        ...routes
+            .filter((route) => route !== mainRoute && isFilterOf(route.filter, McpCallerFilter))
+            .map((route) => ({
+                type: route.filter as unknown as Type<McpCallerFilter>,
+                configuration: { ...(route.configuration ?? {}) } as Record<string, unknown>,
+            })),
+    ];
+    for (const recipe of recipes) {
+        if (isFilterOf(recipe.type as any, McpScope)) {
+            const scope = recipe.configuration.scope;
+            const scopes = typeof scope === 'string' ? [scope] : Array.isArray(scope) ? scope : [];
+            if (scopes.length === 0 || scopes.some((s) => typeof s !== 'string' || s === '')) {
+                throw new McpToolDeclarationError(`${where}: McpScope needs a scope (a string or a list of strings)`);
+            }
+        }
+    }
+    return recipes;
+}
+
 function readTool(
     ajv: Ajv2020,
     controller: Type<object>,
@@ -211,24 +352,7 @@ function readTool(
         throw new McpToolDeclarationError(`${where}: a tool needs a description`);
     }
 
-    const callerFilterRecipes: CallerFilterRecipe[] = [
-        ...controllerFilters,
-        ...routes
-            .filter((route) => route !== toolRoute && isFilterOf(route.filter, McpCallerFilter))
-            .map((route) => ({
-                type: route.filter as unknown as Type<McpCallerFilter>,
-                configuration: { ...(route.configuration ?? {}) } as Record<string, unknown>,
-            })),
-    ];
-    for (const recipe of callerFilterRecipes) {
-        if (isFilterOf(recipe.type as any, McpScope)) {
-            const scope = recipe.configuration.scope;
-            const scopes = typeof scope === 'string' ? [scope] : Array.isArray(scope) ? scope : [];
-            if (scopes.length === 0 || scopes.some((s) => typeof s !== 'string' || s === '')) {
-                throw new McpToolDeclarationError(`${where}: McpScope needs a scope (a string or a list of strings)`);
-            }
-        }
-    }
+    const callerFilterRecipes = routeCallerFilters(where, routes, toolRoute, controllerFilters);
 
     const extractors: ExtractorDefinition<any>[] = Reflect.getMetadata(EXTRACTOR_KEY, prototype, method) ?? [];
     // flexible-decorators reads parameter names from the method's source; default values and

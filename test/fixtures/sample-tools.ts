@@ -1,11 +1,15 @@
 import { AfterExecution, Controller, Param, Route } from 'flexible-decorators';
-import { injectable } from 'tsyringe';
+import { inject, injectable } from 'tsyringe';
 import {
     McpCallerFilter,
     McpRequestContext,
     McpArgument,
     McpArguments,
     McpCaller,
+    McpCancellation,
+    McpDynamicTools,
+    McpDynamicToolDescription,
+    McpToolResolver,
     McpScope,
     McpTool,
     McpToolName,
@@ -120,5 +124,188 @@ export class UtilityTools {
     @Route(McpTool, { name: 'explode', description: 'Always fails.' })
     async explode(): Promise<McpToolResult> {
         throw new Error('secret internal detail');
+    }
+}
+
+/**
+ * Dynamic tools (0.2.0): tools known per request. `ConnectedTools` lists a few "remote" tools
+ * (plus entries that must be dropped) and offers names without any remote call.
+ */
+@injectable()
+export class ConnectedTools implements McpToolResolver {
+    public static listCalls = 0;
+    public static offerCalls = 0;
+
+    async list(context: McpRequestContext): Promise<McpDynamicToolDescription[]> {
+        ConnectedTools.listCalls++;
+        if ((context.caller as TestCaller | undefined)?.userId === 'lonely') return [];
+        return [
+            {
+                name: 'remote__echo',
+                description: 'Echoes its arguments (a third-party schema: draft-07 and a vendor keyword).',
+                inputSchema: {
+                    $schema: 'http://json-schema.org/draft-07/schema#',
+                    type: 'object',
+                    properties: { text: { type: 'string' } },
+                    'x-vendor-hint': true,
+                },
+                annotations: { readOnlyHint: true },
+            },
+            { name: 'remote__image', description: 'Answers an image.', inputSchema: { type: 'object' } },
+            { name: 'remote__slow', description: 'Waits until cancelled.', inputSchema: { type: 'object' } },
+            { name: 'get_project', description: 'Clashes with a declared tool.', inputSchema: { type: 'object' } },
+            { name: 'remote__echo', description: 'A duplicate.', inputSchema: { type: 'object' } },
+            { name: 'bad name!', description: 'Not a tool name.', inputSchema: { type: 'object' } },
+            { name: 'remote__not_object', description: 'Schema is not an object schema.', inputSchema: { type: 'string' } },
+            // A third-party entry the SDK client would choke on: dropped, the rest still listed.
+            { name: 'remote__bad_output', description: 'Broken output schema.', inputSchema: { type: 'object' }, outputSchema: { type: 'array' } },
+            // Passes the SDK's shape check, but its output schema doesn't compile (the SDK client would throw).
+            {
+                name: 'remote__bad_compile',
+                description: 'Output schema with an unknown type.',
+                inputSchema: { type: 'object' },
+                outputSchema: { type: 'object', properties: { a: { type: 'nope' } } },
+            },
+            // Named like a declared tool a read-only caller can't see: dropped (it could never be called).
+            { name: 'rename_project', description: 'Clashes with a hidden declared tool.', inputSchema: { type: 'object' } },
+            // Tasks aren't supported: listed without `execution`.
+            { name: 'remote__tasky', description: 'Asks for tasks.', inputSchema: { type: 'object' }, execution: { taskSupport: 'required' } },
+        ];
+    }
+
+    offers(name: string): boolean {
+        ConnectedTools.offerCalls++;
+        return ['remote__echo', 'remote__image', 'remote__slow', 'remote__fail', 'remote__tasky', 'shared__tool'].includes(name);
+    }
+}
+
+/** A second resolver: its own tool, and one name ConnectedTools also offers. */
+@injectable()
+export class PartnerTools implements McpToolResolver {
+    async list(): Promise<McpDynamicToolDescription[]> {
+        return [
+            { name: 'partner__ping', description: 'Pong.', inputSchema: { type: 'object' } },
+            { name: 'remote__image', description: 'Already listed by ConnectedTools.', inputSchema: { type: 'object' } },
+        ];
+    }
+
+    offers(name: string): boolean {
+        return name === 'partner__ping' || name === 'shared__tool';
+    }
+}
+
+/** A resolver whose listing fails (its message must never reach a client). */
+@injectable()
+export class BrokenTools implements McpToolResolver {
+    async list(): Promise<McpDynamicToolDescription[]> {
+        throw new Error('token=secret');
+    }
+
+    offers(): boolean {
+        return false;
+    }
+}
+
+@Controller({ singleton: true })
+export class ConnectedToolsController {
+    public static calls: string[] = [];
+    public static slowAborted = false;
+
+    @Route(McpDynamicTools, { resolver: ConnectedTools })
+    @Route(McpScope, { scope: 'read' })
+    @AfterExecution(AuditMiddleware, 'record', { singleton: true })
+    async call(
+        @Param(McpCaller) caller: TestCaller,
+        @Param(McpToolName) name: string,
+        @Param(McpArguments) args: Record<string, unknown>,
+        @Param(McpCancellation) signal: AbortSignal
+    ): Promise<McpToolResult> {
+        ConnectedToolsController.calls.push(name);
+        switch (name) {
+            case 'remote__image':
+                return McpToolResult.of({
+                    content: [{ type: 'image', data: 'aGk=', mimeType: 'image/png' }],
+                    structuredContent: { width: 1 },
+                    _meta: { source: 'remote' },
+                });
+            case 'remote__slow':
+                await new Promise<void>((resolve) => {
+                    const timer = setTimeout(resolve, 10000);
+                    signal.addEventListener('abort', () => {
+                        ConnectedToolsController.slowAborted = true;
+                        clearTimeout(timer);
+                        resolve();
+                    });
+                });
+                return McpToolResult.text('finished');
+            case 'remote__fail':
+                throw new Error('remote said: password=hunter2');
+            default:
+                return McpToolResult.json({ name, args, caller: caller?.userId ?? null });
+        }
+    }
+}
+
+@Controller({ singleton: true })
+export class PartnerToolsController {
+    public static calls: string[] = [];
+
+    @Route(McpDynamicTools, { resolver: PartnerTools })
+    async call(@Param(McpToolName) name: string): Promise<McpToolResult> {
+        PartnerToolsController.calls.push(name);
+        return McpToolResult.text(`pong from ${name}`);
+    }
+}
+
+@Controller({ singleton: true })
+export class BrokenToolsController {
+    @Route(McpDynamicTools, { resolver: BrokenTools })
+    async call(): Promise<McpToolResult> {
+        return McpToolResult.text('never');
+    }
+}
+
+/** A resolver whose `offers` fails: a call can't be routed, so it answers a tool error. */
+@injectable()
+export class ThrowingOffers implements McpToolResolver {
+    async list(): Promise<McpDynamicToolDescription[]> {
+        return [];
+    }
+
+    offers(): boolean {
+        throw new Error('offers exploded: key=secret');
+    }
+}
+
+@Controller({ singleton: true })
+export class ThrowingOffersController {
+    public static calls = 0;
+
+    @Route(McpDynamicTools, { resolver: ThrowingOffers })
+    async call(): Promise<McpToolResult> {
+        ThrowingOffersController.calls++;
+        return McpToolResult.text('never');
+    }
+}
+
+/** A resolver that needs a registration nobody made: `run()` must fail. */
+@injectable()
+export class UnbuildableTools implements McpToolResolver {
+    constructor(@inject('NotRegistered') private readonly missing: unknown) {}
+
+    async list(): Promise<McpDynamicToolDescription[]> {
+        return [];
+    }
+
+    offers(): boolean {
+        return !!this.missing;
+    }
+}
+
+@Controller({ singleton: true })
+export class UnbuildableToolsController {
+    @Route(McpDynamicTools, { resolver: UnbuildableTools })
+    async call(): Promise<McpToolResult> {
+        return McpToolResult.text('never');
     }
 }
